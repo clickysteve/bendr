@@ -164,7 +164,7 @@ select{appearance:none; -webkit-appearance:none; padding-right:16px;
 .prow .sldwrap{min-height:24px;}
 .prow input[type=range]{height:24px;}
 .prow .prst{min-width:24px; min-height:24px; padding:0; display:inline-flex; align-items:center; justify-content:center;}
-.secreset, .sechelp, .secbypass{min-height:22px;}
+.secreset, .secroll, .sechelp, .secbypass{min-height:22px;}
 .copymode{font-size:7.5px; letter-spacing:1px; padding:2px 5px; color:var(--dim); min-width:52px;}
 .copymode:hover{color:var(--amber); border-color:var(--amber);}
 #dockTabs button, .menubtn, .chantools button, .trow button{min-height:24px;}
@@ -314,7 +314,9 @@ body.nomix #mixCollapse i, body.nobend #bendCollapse i, body.nodock #dockFold i{
   padding:4px 9px; border-radius:4px; background:transparent; border:1px dashed var(--line);
   font-size:9px; letter-spacing:1px; color:var(--dim); white-space:nowrap;
 }
-.secreset{margin-left:auto; padding:1px 6px; font-size:8px; color:var(--dim); border-color:var(--line); letter-spacing:1px;}
+.secroll{margin-left:auto; padding:1px 6px; font-size:8px; color:var(--dim); border-color:var(--line); letter-spacing:1px;}
+.secroll:hover{color:var(--cyan); border-color:var(--cyan);}
+.secreset{margin-left:6px; padding:1px 6px; font-size:8px; color:var(--dim); border-color:var(--line); letter-spacing:1px;}
 .secreset:hover{color:var(--red); border-color:var(--red);}
 #spd.hot::-webkit-slider-thumb{background:var(--red); box-shadow:0 0 6px var(--red);}
 /* right-click modulation menu */
@@ -1076,7 +1078,7 @@ audio,video{display:none;}
 .mixbus.mixmaster .mval{color:var(--cyan);}
 .modtick{top:6px; height:18px;}
   .stagepill{padding:9px 10px; font-size:10px;}
-  .secreset{padding:5px 9px; font-size:9px;}
+  .secreset, .secroll{padding:5px 9px; font-size:9px;}
 }
 @media (max-width:900px){
   html,body{overscroll-behavior:none;}

@@ -338,35 +338,40 @@ function rndTargets(){
   if(rndOpts.scope === "all") return CHANNELS.slice();
   return linkChans ? CHANNELS.slice() : [activeChan];
 }
+/* The weighted roll for a single parameter, shared by a full-patch roll and a
+   single-section roll. CRT, the bus transitions, morph and the overlay are
+   passed through unweighted here — rollChannel below treats that as "leave
+   alone", which is what a roll of the whole patch should do with your display
+   and transition setup; a section's own ROLL button calls this directly and
+   gets an actual roll out of it instead, which is the point of asking for one
+   section by name. */
+function rollValue(p){
+  if(p.id==="kaleido") return Math.random()<0.78 ? 0 : 0.5+Math.random()*0.5;
+  if(p.id==="kaleidoN") return 2+Math.floor(Math.random()*7);
+  if(p.sec==="frame") return Math.random()<0.7 ? p.def : p.def + (Math.random()*2-1)*0.3*(p.max-p.min);
+  if(p.id==="contour") return Math.random()<0.6 ? 0 : Math.random()*0.9;
+  if(p.sec==="contour") return Math.random()<0.5 ? p.def : p.min + Math.random()*(p.max-p.min);
+  if(p.sec==="lab") return Math.random()<0.6 ? p.def : p.min + Math.pow(Math.random(),1.8)*(p.max-p.min);
+  if(p.id==="mosh") return Math.random()<0.6 ? 0 : Math.random()*0.85;
+  if(p.sec==="glitch"||p.sec==="flow") return Math.random()<0.45 ? p.def : p.min + Math.pow(Math.random(),1.5)*(p.max-p.min);
+  if(p.id==="fbAmount") return Math.random()<0.5 ? Math.random()*0.5 : 0.5+Math.random()*0.45;
+  if(p.id==="vRoll") return Math.random()<0.75 ? 0 : (Math.random()*2-1)*0.3;
+  if(p.id==="saturation") return 0.6+Math.random()*1.6;
+  if(p.id==="contrast") return 0.8+Math.random()*0.7;
+  if(p.id==="brightness") return (Math.random()*2-1)*0.25;
+  const bias = Math.pow(Math.random(), 1.6);
+  let v = p.min + bias*(p.max-p.min);
+  if(p.min<0 && Math.random()<0.5) v = -v*0.8;
+  return Math.min(p.max, Math.max(p.min, v));
+}
 /* One roll of the dice for one channel. Kept separate from the apply so ALL
    FOUR can roll each channel independently and get four different patches
    rather than four copies of one. */
 function rollChannel(ch){
   const bases = {};
   for(const p of PLIST){
-    let v;
-    const r = Math.random();
-    if(p.sec==="crt"){ v = getBase(p.id); }
-    else if(p.id==="kaleido"){ v = Math.random()<0.78 ? 0 : 0.5+Math.random()*0.5; }
-    else if(p.id==="kaleidoN"){ v = 2+Math.floor(Math.random()*7); }
-    else if(p.sec==="frame"){ v = Math.random()<0.7 ? p.def : p.def + (Math.random()*2-1)*0.3*(p.max-p.min); }
-    else if(p.id==="contour"){ v = Math.random()<0.6 ? 0 : Math.random()*0.9; }
-    else if(p.sec==="contour"){ v = Math.random()<0.5 ? p.def : p.min + Math.random()*(p.max-p.min); }
-    else if(p.sec==="mixer" || p.sec==="morph" || p.sec==="overlay"){ v = getBase(p.id); }
-    else if(p.sec==="lab"){ v = Math.random()<0.6 ? p.def : p.min + Math.pow(Math.random(),1.8)*(p.max-p.min); }
-    else if(p.id==="mosh"){ v = Math.random()<0.6 ? 0 : Math.random()*0.85; }
-    else if(p.sec==="glitch"||p.sec==="flow"){ v = Math.random()<0.45 ? p.def : p.min + Math.pow(Math.random(),1.5)*(p.max-p.min); }
-    else if(p.id==="fbAmount"){ v = Math.random()<0.5 ? Math.random()*0.5 : 0.5+Math.random()*0.45; }
-    else if(p.id==="vRoll"){ v = Math.random()<0.75 ? 0 : (Math.random()*2-1)*0.3; }
-    else if(p.id==="saturation"){ v = 0.6+Math.random()*1.6; }
-    else if(p.id==="contrast"){ v = 0.8+Math.random()*0.7; }
-    else if(p.id==="brightness"){ v = (Math.random()*2-1)*0.25; }
-    else {
-      const bias = Math.pow(Math.random(), 1.6);
-      v = p.min + bias*(p.max-p.min);
-      if(p.min<0 && Math.random()<0.5) v = -v*0.8;
-      v = Math.min(p.max, Math.max(p.min, v));
-    }
+    let v = (p.sec==="crt" || p.sec==="mixer" || p.sec==="morph" || p.sec==="overlay")
+      ? getBase(p.id) : rollValue(p);
     /* KEEP SOURCE: hold the pattern synth and the framing where they are, so
        what the channel is looking at survives the roll */
     if(rndOpts.keepSrc && SRC_SECS.has(p.sec)) v = getBase(p.id, p.master ? undefined : ch);
@@ -426,6 +431,34 @@ function randomizeAll(){
   toast("Randomized "+(targets.length===1 ? "channel "+targets[0] : targets.join("+"))
         + (rndOpts.keepSrc?" \u00b7 source kept":"") + (rndOpts.keepMod?" \u00b7 mod kept":"")
         + (rndOpts.keepMix?" \u00b7 output kept":""));
+}
+/* The ROLL button on a single section's header. Same dice, same CHANNELS/ALL
+   FOUR scope as the big RANDOMIZE button (rndTargets, rndOpts.scope) so the
+   two behave the same way once you know one of them \u2014 but KEEP SOURCE/MOD/MIX
+   is a guard against a full reroll eating something you didn't ask to touch,
+   and asking for this one section by name is exactly that ask, so it is
+   ignored here, and so is the crt/mixer/morph/overlay pass-through rollChannel
+   gives a full reroll. */
+function randomizeSection(id){
+  const secParams = PLIST.filter(p=>p.sec===id);
+  if(!secParams.length) return;
+  pushHistory();
+  const targets = rndTargets();
+  const perChannel = rndOpts.scope === "all";
+  for(const p of secParams){
+    if(p.master){ mBase[p.id] = rollValue(p); morphOverride.add("M:"+p.id); continue; }
+    if(perChannel){
+      for(const ch of targets){ chanBase[ch][p.id] = rollValue(p); morphOverride.add(ch+":"+p.id); }
+    } else {
+      const v = rollValue(p);
+      for(const ch of targets){ chanBase[ch][p.id] = v; morphOverride.add(ch+":"+p.id); }
+    }
+  }
+  if(typeof cancelGlide === "function") cancelGlide();
+  refreshUI(); refreshToggles();
+  const sec = SECTIONS.find(x=>x.id===id);
+  toast("Randomized "+(sec ? sec.name : id.toUpperCase())
+        + (targets.length>1 ? " \u00b7 "+targets.join("+") : ""));
 }
 function mutate(){
   pushHistory();

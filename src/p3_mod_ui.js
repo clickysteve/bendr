@@ -1876,6 +1876,11 @@ function buildPanel(){
     attachTip(hb, "SECTION REFERENCE", "Opens the manual at this section, with every control in it and what each one does.");
     hb.onclick = e=>{ e.stopPropagation(); openSectionHelp(sec.id); };
     h.appendChild(hb);
+    const rl = document.createElement("button");
+    rl.className = "secroll"; rl.textContent = "ROLL";
+    attachTip(rl, "RANDOMIZE SECTION", "Rolls every control in this section only, on the channels the big RANDOMIZE button is currently set to touch \u2014 leaving every other section exactly as it is.", "Z undoes it, same as RANDOMIZE.");
+    rl.onclick = e=>{ e.stopPropagation(); randomizeSection(sec.id); };
+    h.appendChild(rl);
     const rb = document.createElement("button");
     rb.className = "secreset"; rb.textContent = "RESET";
     attachTip(rb, "RESET SECTION", "Returns every control in this section to its default, on the channel you are editing.", "Individual controls reset with a double-click, or the \u21ba that appears when you hover the row.");
@@ -1891,7 +1896,7 @@ function buildPanel(){
     if(sec.zone === "chain") makeSectionDraggable(d, h, sec.id);
     if(SECHELP[sec.id]) attachTip(h, sec.name, SECHELP[sec.id],
       (sec.zone === "chain" ? "Click to collapse \u00b7 drag the handle to reorder \u00b7 " : "Click to collapse \u00b7 ")
-      + "RESET returns the whole section to defaults");
+      + "ROLL randomizes just this section \u00b7 RESET returns the whole section to defaults");
     const body = document.createElement("div"); body.className = "secbody";
     d.appendChild(body);
     secEls[sec.id] = d;

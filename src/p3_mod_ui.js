@@ -1877,7 +1877,10 @@ function buildPanel(){
     hb.onclick = e=>{ e.stopPropagation(); openSectionHelp(sec.id); };
     h.appendChild(hb);
     const rl = document.createElement("button");
-    rl.className = "secroll"; rl.textContent = "ROLL";
+    /* a glyph rather than "ROLL": the header row is already CH tag, bypass
+       eye, "?" and RESET wide, and a text label here is what pushed RESET
+       off the edge of a narrow sidebar */
+    rl.className = "secroll"; rl.textContent = "\u2684";
     attachTip(rl, "RANDOMIZE SECTION", "Rolls every control in this section only, on the channels the big RANDOMIZE button is currently set to touch \u2014 leaving every other section exactly as it is.", "Z undoes it, same as RANDOMIZE.");
     rl.onclick = e=>{ e.stopPropagation(); randomizeSection(sec.id); };
     h.appendChild(rl);

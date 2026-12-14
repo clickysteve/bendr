@@ -70,6 +70,16 @@ Last, over everything, the deck's own display: a transport symbol, a tape counte
 
 ![The lens, the glass, the panel and the deck's burnt-in display](docs/doc_overlay.png)
 
+## Grade and frame guard
+
+Two master sections on the OUT tab finish the picture. **GRADE** is a colour grade over the final frame, after everything that feeds back, so it never compounds: exposure, levels, contrast, gamma, saturation, vibrance, hue, gains, warmth and tint, the colour damage group (channel swaps, isolation, false colour, threshold, spot hue, gradient maps), and a palette that guides, maps, restricts or dithers the picture to a set of colours. **FRAME GUARD** keeps the picture a full rectangle: PROTECTED holds the effects that pull it off its edges and covers movement with an edge fill (overscan, mirror, wrap, clamp or black), STRICT also takes off the vignette, bezel and glass, and each of twenty features can be allowed or held by hand, for all channels or one.
+
+Both are neutral by default, so every older patch looks as it did. Both modulate, learn, record and morph like any other control, and RANDOMIZE ALL leaves GRADE alone: it has its own dice, bypass and reset.
+
+![GRADE](docs/doc_grade.png)
+
+![FRAME GUARD](docs/doc_guard.png)
+
 ## The scan processor
 
 Every other stage here is a fragment shader: one output pixel from one input pixel. This one is not, and it cannot be.

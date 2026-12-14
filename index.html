@@ -10816,6 +10816,9 @@ function rollChannel(ch){
   }
   return bases;
 }
+/* the controls a full reroll may patch a modulator to: not GRADE, which a
+   reroll leaves alone in every other way too */
+const ROLL_DSTS = PLIST.filter(p=>p.sec !== "grade" && p.sec !== "guard");
 function randomizeAll(){
   pushHistory();
   const targets = rndTargets();
@@ -10840,7 +10843,7 @@ function randomizeAll(){
       rts.push({
         ch: targets[Math.floor(Math.random()*targets.length)],
         src: MODSRC[Math.floor(Math.random()*7)].id,   // LFOs + chaos/drift/spike
-        dst: PLIST[Math.floor(Math.random()*PLIST.length)].id,
+        dst: ROLL_DSTS[Math.floor(Math.random()*ROLL_DSTS.length)].id,
         amt: (Math.random()*2-1)*0.55,
       });
     }
@@ -10988,8 +10991,12 @@ function captureState(){
   if(Object.keys(sf).length) st.srcFile = sf;
   /* the take rides along by reference, so an edit to it can be undone; a
      saved patch carries it properly (serializePatch) */
-  st._take = {data:perfRec.data, len:perfRec.len, sources:perfRec.sources, marks:perfRec.marks,
-              range:perfRec.range, orig:perfRec.orig, audio:perfRec.audio};
+  /* Not enumerable: it is for undo only, and a spread copy or a JSON
+     stringify of this state (a preset, the autosave, another app's own copy)
+     must not carry the take by the back door. */
+  Object.defineProperty(st, "_take", {enumerable:false, configurable:true, writable:true,
+    value:{data:perfRec.data, len:perfRec.len, sources:perfRec.sources, marks:perfRec.marks,
+           range:perfRec.range, orig:perfRec.orig, audio:perfRec.audio}});
   return st;
 }
 /* ---- the patch, as a file ----
@@ -11135,14 +11142,15 @@ function restoreState(st){
   if(typeof syncChanInputUI === "function") syncChanInputUI();
   if(st.snapSlots) for(let i=0;i<SNAP_N;i++) snapSlots[i] = st.snapSlots[i] || null;
   if(st.snapGlide !== undefined) snapGlide = st.snapGlide;
-  if(st._take){
+  if(st.perfTake) loadTakeFromPatch(st);
+  else if(st._take){
     /* an undo or redo: the take as it was, by reference */
     if(perfRec.mode === "rec") perfStop();
     Object.assign(perfRec, st._take);
     perfRec.rev++;
     perfRec.held.clear(); perfRec.dubPts.clear(); perfRec.dubFrom.clear();
     if(typeof refreshMarksUI === "function") refreshMarksUI();
-  } else if(st.perfTake) loadTakeFromPatch(st);
+  }
   applyGradeGuardState(st);
   if(st.srcFile) for(const ch of CHANNELS){
     const spec = st.srcFile[ch];

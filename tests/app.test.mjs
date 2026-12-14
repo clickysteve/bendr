@@ -88,6 +88,22 @@ test("SAVE writes everything the patch holds, and it all comes back", {skip}, as
   await page.close(); await b.page.close();
 });
 
+test("a copy of the live state never carries the take by the back door", {skip}, async ()=>{
+  const {page, errors} = await open(browser);
+  const r = await page.evaluate(()=>{
+    perfStart(); for(let i=0;i<10;i++){ chanBase.A.hue = i/10; updatePerf(1/24); } perfStop();
+    const copy = {app:"bendr", v:5, ...captureState()};
+    const json = JSON.parse(JSON.stringify(captureState()));
+    const withTake = {app:"bendr", v:5, ...captureState(), perfTake:[{t:0, v:{"A:hue":0.5}}], perfLen:2};
+    perfClear();
+    restoreState(withTake);
+    return {spread: "_take" in copy, json: "_take" in json, loaded: perfRec.data.length, len: perfRec.len};
+  });
+  assert.deepEqual(r, {spread:false, json:false, loaded:1, len:2});
+  assert.deepEqual(errors, []);
+  await page.close();
+});
+
 test("a patch from before GRADE and FRAME GUARD looks exactly as it did", {skip}, async ()=>{
   const {page, errors} = await open(browser);
   /* the shape SAVE wrote in v38: no grade, no guard, a version 1 take */
@@ -121,7 +137,8 @@ test("GRADE: neutral is free, it changes the picture, bypass and RESET undo it, 
   assert.equal(await page.evaluate(()=>gradeLast), null, "bypassed");
   await page.evaluate(()=>{ secBypass.grade = false; secBypassOn = false; bumpParams(); });
   const before = await page.evaluate(()=>Object.fromEntries(Object.keys(BI.GRADE_NEUTRAL).map(k=>[k, mBase[k]])));
-  await page.evaluate(()=>randomizeAll());
+  for(let i=0;i<20;i++) await page.evaluate(()=>randomizeAll());
+  assert.ok(await page.evaluate(()=>!routes.some(r=>P[r.dst] && P[r.dst].sec === "grade")), "no reroll patches a modulator to GRADE");
   const after = await page.evaluate(()=>Object.fromEntries(Object.keys(BI.GRADE_NEUTRAL).map(k=>[k, mBase[k]])));
   assert.deepEqual(after, before);
   await page.evaluate(()=>randomizeSection("grade"));

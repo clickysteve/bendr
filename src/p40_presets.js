@@ -305,7 +305,10 @@ document.getElementById("btnPresetSave").onclick = ()=>{
   const name = (prompt("Name this preset", suggested) || "").trim();
   if(!name) return;
   const existing = userPresets.findIndex(p=>p.name.toLowerCase() === name.toLowerCase());
-  const entry = {name, state: trimState(captureState())};
+  const cs = captureState();
+  /* a preset is a look: it neither carries a take nor swaps anybody's footage */
+  delete cs._take; delete cs.srcFile;
+  const entry = {name, state: trimState(cs)};
   if(existing >= 0) userPresets[existing] = entry; else userPresets.push(entry);
   saveUserPresets(); rebuildPresetList();
   selPreset.value = "u"+(existing >= 0 ? existing : userPresets.length-1);
@@ -370,7 +373,9 @@ function rollValue(p){
 function rollChannel(ch){
   const bases = {};
   for(const p of PLIST){
-    let v = (p.sec==="crt" || p.sec==="mixer" || p.sec==="morph" || p.sec==="overlay")
+    /* GRADE and FRAME GUARD sit out a full reroll: a grade is a decision
+       about the finished picture, and it has its own dice on its header */
+    let v = (p.sec==="crt" || p.sec==="mixer" || p.sec==="morph" || p.sec==="overlay" || p.sec==="grade" || p.sec==="guard")
       ? getBase(p.id) : rollValue(p);
     /* KEEP SOURCE: hold the pattern synth and the framing where they are, so
        what the channel is looking at survives the roll */
@@ -379,6 +384,9 @@ function rollChannel(ch){
   }
   return bases;
 }
+/* the controls a full reroll may patch a modulator to: not GRADE, which a
+   reroll leaves alone in every other way too */
+const ROLL_DSTS = PLIST.filter(p=>p.sec !== "grade" && p.sec !== "guard");
 function randomizeAll(){
   pushHistory();
   const targets = rndTargets();
@@ -403,7 +411,7 @@ function randomizeAll(){
       rts.push({
         ch: targets[Math.floor(Math.random()*targets.length)],
         src: MODSRC[Math.floor(Math.random()*7)].id,   // LFOs + chaos/drift/spike
-        dst: PLIST[Math.floor(Math.random()*PLIST.length)].id,
+        dst: ROLL_DSTS[Math.floor(Math.random()*ROLL_DSTS.length)].id,
         amt: (Math.random()*2-1)*0.55,
       });
     }
@@ -440,6 +448,11 @@ function randomizeAll(){
    ignored here, and so is the crt/mixer/morph/overlay pass-through rollChannel
    gives a full reroll. */
 function randomizeSection(id){
+  if(id === "grade"){
+    pushHistory(); rollGrade();
+    if(typeof cancelGlide === "function") cancelGlide();
+    refreshUI(); toast("Randomized GRADE"); return;
+  }
   const secParams = PLIST.filter(p=>p.sec===id);
   if(!secParams.length) return;
   pushHistory();
@@ -535,7 +548,78 @@ function captureState(){
   /* the shape of the frame is part of the piece, not a machine setting: a patch
      built for a phone screen is not the same patch at 16:9 */
   st.procAR = procAR; st.procRes = procRes;
+  /* the grade's palette and the frame guard are switches, not parameters */
+  Object.assign(st, gradeGuardState());
+  /* A clip or a still on a channel, by the hash of its content. The file
+     itself cannot travel in a patch, but the reference can, so the patch
+     finds the footage again when it is in this session's media bin and lists
+     it as missing (by name and size) when it is not. */
+  const sf = {};
+  for(const ch of CHANNELS) if(SRC[ch].mode === "file" && (SRC[ch].mediaId || SRC[ch].name)) sf[ch] = currentSourceSpec(ch);
+  if(Object.keys(sf).length) st.srcFile = sf;
+  /* the take rides along by reference, so an edit to it can be undone; a
+     saved patch carries it properly (serializePatch) */
+  /* Not enumerable: it is for undo only, and a spread copy or a JSON
+     stringify of this state (a preset, the autosave, another app's own copy)
+     must not carry the take by the back door. */
+  Object.defineProperty(st, "_take", {enumerable:false, configurable:true, writable:true,
+    value:{data:perfRec.data, len:perfRec.len, sources:perfRec.sources, marks:perfRec.marks,
+           range:perfRec.range, orig:perfRec.orig, audio:perfRec.audio}});
   return st;
+}
+/* ---- the patch, as a file ----
+   The one way a patch is written down. SAVE, the autosave and BENDR_API all
+   come through here, so nothing can be in one and missing from another: that
+   is how SAVE came to drop the MIDI map, the audio taps, the stems and the
+   processing resolution while the autosave kept them. Everything captureState
+   holds, plus what only belongs in a file: the snapshot bank, the take and
+   its tables, the media the patch refers to, and anything another app stored
+   in it (ext), which BENDR carries without reading. */
+let patchExt = null;
+function serializePatch(opts){
+  opts = opts || {};
+  const st = captureState();
+  delete st._take;
+  const out = Object.assign({app:"bendr", v:5, bendr:BENDR_VERSION}, st);
+  out.snapSlots = snapSlots.map(x=>x ? JSON.parse(JSON.stringify(x)) : null);
+  out.snapGlide = snapGlide;
+  if(opts.take !== false && perfRec.data.length){
+    out.perfTake = perfRec.data; out.perfLen = perfRec.len;
+    out.perfV = 2;
+    if(perfRec.sources.length) out.perfSources = perfRec.sources;
+    if(perfRec.marks.length) out.perfMarks = perfRec.marks;
+    if(perfRec.range) out.perfLoop = {a:perfRec.range[0], b:perfRec.range[1], on:!!perfRec.loop};
+    if(perfRec.audio) out.perfAudio = perfRec.audio;
+    if(perfRec.orig && opts.orig !== false && perfRec.orig !== perfRec.data) out.perfOrig = perfRec.orig;
+  }
+  const used = mediaInUse();
+  const refs = [];
+  for(const id of used){ const e = mediaGet(id); if(e) refs.push(mediaRefOf(e)); }
+  /* footage the patch asked for and never got is still footage it needs */
+  for(const r of mediaWanted) if(!refs.some(x=>x.id === r.id) && used.has(r.id)) refs.push(r);
+  if(refs.length) out.media = refs;
+  if(patchExt) out.ext = JSON.parse(JSON.stringify(patchExt));
+  return JSON.parse(JSON.stringify(out));
+}
+/* a take as a patch has it, into the recorder */
+function loadTakeFromPatch(st){
+  if(perfRec.mode !== "off") perfStop();
+  perfRec.data = BI.takeNormalize(st.perfTake);
+  perfRec.len = BI.takeLength(perfRec.data, st.perfLen);
+  perfRec.v = BI.takeVersion(st);
+  perfRec.sources = (Array.isArray(st.perfSources) ? st.perfSources : []).map(x=>BI.sourceNormalize(x));
+  perfRec.marks = (Array.isArray(st.perfMarks) ? st.perfMarks : [])
+    .filter(m=>m && isFinite(+m.t)).map(m=>({t:+m.t, name:String(m.name || "")})).sort((a,b)=>a.t-b.t);
+  const lp = st.perfLoop;
+  perfRec.range = (lp && isFinite(+lp.a) && isFinite(+lp.b) && +lp.b > +lp.a) ? [+lp.a, +lp.b] : null;
+  if(lp && lp.on !== undefined) perfRec.loop = !!lp.on;
+  perfRec.audio = (st.perfAudio && typeof st.perfAudio === "object") ? {media:String(st.perfAudio.media || ""), offset:+st.perfAudio.offset || 0, name:String(st.perfAudio.name || "")} : null;
+  perfRec.orig = Array.isArray(st.perfOrig) ? BI.takeNormalize(st.perfOrig) : BI.clone(perfRec.data);
+  perfRec.held.clear(); perfRec.dubPts.clear(); perfRec.dubFrom.clear();
+  perfRec.t = 0; perfRec.cursor = 0;
+  perfRec.rev++;
+  for(const k in perfSrcAt) delete perfSrcAt[k];
+  if(typeof refreshMarksUI === "function") refreshMarksUI();
 }
 /* patches from before the mixer was split carry one combined value, where 13
    and 14 were keys and 15-19 were blends. Unpack them into the three stages. */
@@ -626,7 +710,22 @@ function restoreState(st){
   if(typeof syncChanInputUI === "function") syncChanInputUI();
   if(st.snapSlots) for(let i=0;i<SNAP_N;i++) snapSlots[i] = st.snapSlots[i] || null;
   if(st.snapGlide !== undefined) snapGlide = st.snapGlide;
-  if(st.perfTake){ perfRec.data = st.perfTake; perfRec.len = st.perfLen || 0; }
+  if(st.perfTake) loadTakeFromPatch(st);
+  else if(st._take){
+    /* an undo or redo: the take as it was, by reference */
+    if(perfRec.mode === "rec") perfStop();
+    Object.assign(perfRec, st._take);
+    perfRec.rev++;
+    perfRec.held.clear(); perfRec.dubPts.clear(); perfRec.dubFrom.clear();
+    if(typeof refreshMarksUI === "function") refreshMarksUI();
+  }
+  applyGradeGuardState(st);
+  if(st.srcFile) for(const ch of CHANNELS){
+    const spec = st.srcFile[ch];
+    if(!spec) continue;
+    if(SRC[ch].mode === "file" && SRC[ch].mediaId === spec.media) continue;
+    applySourceSpec(ch, spec, {quiet:true});
+  }
   if(typeof refreshSnapUI === "function"){ refreshSnapUI(); refreshPerfUI(); }
   if(st.activeChan) setActiveChan(st.activeChan);
   refreshToggles();
@@ -779,6 +878,7 @@ function resetGlobals(){
   if(typeof refreshLayerUI === "function") refreshLayerUI();
   for(const ch of CHANNELS) genMode[ch] = {shape:0, wave:0, col:1};
   copyDest = BUSPAIR[activeChan];
+  resetGradeGuard();
   { const lb=document.getElementById("btnLinkChans"); if(lb) lb.classList.remove("on"); }
 }
 function initPatch(){
@@ -809,35 +909,17 @@ function initPatch(){
 document.getElementById("btnInit").onclick = initPatch;
 
 /* save / load */
-document.getElementById("btnSave").onclick = ()=>{
-  const snap = snapshotAll();
-  const state = {app:"bendr", v:5, chan:snap.chan, master:snap.master, routes, audioCfg,
-    fbTrailMode, rescanMode, keyChroma, mixMode, edgeMode, wipeInv, activeChan, linkChans,
-    mixMode2, wipeInv2, mixModeM, wipeInvM,
-    mixBlend, mixBlend2, mixBlendM, mixKey, mixKey2, mixKeyM,
-    fbWrap, fbMirror, fbBlend, fbNL, fbInvert, fbFlip, fbTap, outModel, osdMode, osdDate, fieldSrc, flowField, flowEdge,
-    chainOrder: chainOrder.slice(), stageEnabled: {...stageEnabled}, secBypass: {...secBypass},
-    busSrc: {b1:busSrc.b1.slice(), b2:busSrc.b2.slice()},
-    mixTopo, laySrc: laySrc.slice(), layBlend: layBlend.slice(), layKeyMode: layKeyMode.slice(),
-    genMode: JSON.parse(JSON.stringify(genMode)),
-    snapSlots, snapGlide, perfTake: perfRec.data, perfLen: perfRec.len,
-    srcMode: (()=>{ const o={}; for(const ch of CHANNELS){
-      const m = SRC[ch].mode;
-      /* a shader is a generated source like any other, and its code is the
-         source: without it the mode restores to a channel with nothing on it */
-      if(m==="pattern"||m==="synth"||m==="text"||m==="feed"||m==="glsl")
-        o[ch] = {mode:m, pattern:SRC[ch].pattern, feed:SRC[ch].feed,
-                 glsl:SRC[ch].glsl, glslF0:SRC[ch].glslF0, glslF2:SRC[ch].glslF2};
-    } return o; })(),
-    srcText: (()=>{ const o={}; for(const ch of CHANNELS) o[ch] = {...SRC[ch].text}; return o; })()};
-  state.mods = JSON.parse(JSON.stringify(mods));
+document.getElementById("btnSave").onclick = async ()=>{
+  /* footage still being identified is named by its hash once that is known */
+  try{ await mediaSettle(); }catch(e){}
+  const state = serializePatch();
   const blob = new Blob([JSON.stringify(state,null,1)], {type:"application/json"});
   dl(URL.createObjectURL(blob), "bendr-"+stamp()+".json");
   toast("State saved");
 };
 document.getElementById("btnLoad").onclick = ()=>{ fileIn.accept=".json"; fileIn.click(); };
 function loadStateFile(f){
-  f.text().then(txt=>{
+  return f.text().then(txt=>{
     try{
       const s = JSON.parse(txt);
       /* any stray .json used to load as a patch and wipe the current one */
@@ -845,8 +927,9 @@ function loadStateFile(f){
         toast("That .json is not a BENDR patch", true); return;
       }
       pushHistory();
-      restoreState(s);
-      toast("State loaded: "+f.name);
+      loadPatch(s);
+      const miss = mediaMissing();
+      toast("State loaded: "+f.name + (miss.length ? "  \u00b7  "+miss.length+" file"+(miss.length===1?"":"s")+" to relink: drop "+(miss.length===1?"it":"them")+" on the window" : ""), !!miss.length);
     }catch(e){ console.error(e); toast("Couldn't load that file: "+e.message, true); }
   });
 }
@@ -860,3 +943,13 @@ function dl(url, name){
   setTimeout(()=>URL.revokeObjectURL(url), 30000);
 }
 
+
+/* Load a patch object, from a file, the API or another app: the one way in.
+   Remembers the media it asks for (so anything missing can be relinked by
+   dropping it on the window) and keeps anything another app stored in it. */
+function loadPatch(st){
+  mediaWanted = BI.patchMedia(st).refs;
+  patchExt = (st.ext && typeof st.ext === "object") ? JSON.parse(JSON.stringify(st.ext)) : null;
+  restoreState(st);
+  if(typeof renderMediaPanel === "function") renderMediaPanel();
+}

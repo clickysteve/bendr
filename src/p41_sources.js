@@ -74,20 +74,22 @@ const IMG_ANIM_RE = /\.(gif|webp|apng)$/i;
    corruption, the enhancer, the scan processor — then has something to chew on
    that never changes, which is exactly the condition under which a feedback
    patch develops properly. */
-function handleImageFile(f, ch){
+function handleImageFile(f, ch, opts){
   const S = SRC[ch];
   stopCam(ch);
   try{ S.video.pause(); }catch(e){}
   S.video.srcObject = null;
   S.video.removeAttribute("src");
-  if(S.objUrl){ try{ URL.revokeObjectURL(S.objUrl); }catch(e){} }
-  S.objUrl = URL.createObjectURL(f);
+  /* every file goes through the media bin, which owns its URL: a channel
+     never revokes one, because another channel or a take may be using it */
+  const ent = mediaEnsure(f, opts);
+  S.objUrl = ent.url; S.mediaId = ent.id;
   if(!S.img){ S.img = new Image(); S.img.decoding = "async"; }
   S.img.onload = ()=>{
     S.stillDirty = true;
     S.aspect = (S.img.naturalWidth || 16) / (S.img.naturalHeight || 9);
     syncChanInputUI();
-    toast("Channel "+ch+": "+f.name+"  "+S.img.naturalWidth+"x"+S.img.naturalHeight);
+    if(!(opts && opts.quiet)) toast("Channel "+ch+": "+f.name+"  "+S.img.naturalWidth+"x"+S.img.naturalHeight);
   };
   S.img.onerror = ()=>{ toast("Couldn't decode that image", true); };
   S.img.src = S.objUrl;
@@ -101,18 +103,17 @@ function handleImageFile(f, ch){
   S.speed = 1;
   syncChanInputUI();
 }
-function handleFile(f, ch){
+function handleFile(f, ch, opts){
   ch = ch || activeChan;
-  if(f.name.endsWith(".json")){ loadStateFile(f); return; }
-  if((f.type && f.type.startsWith("image/")) || IMG_RE.test(f.name)){ handleImageFile(f, ch); return; }
-  if(!f.type.startsWith("video/") && !/\.(mp4|mov|webm|m4v|mkv)$/i.test(f.name)){ toast("Not a video or image file", true); return; }
+  if(/\.json$/i.test(f.name)){ loadStateFile(f); return; }
+  if((f.type && f.type.startsWith("image/")) || IMG_RE.test(f.name)){ handleImageFile(f, ch, opts); return; }
+  if(!(f.type||"").startsWith("video/") && !/\.(mp4|mov|webm|m4v|mkv)$/i.test(f.name)){ toast("Not a video or image file", true); return; }
   const S = SRC[ch];
   stopCam(ch);
   S.still = false; S.stillAnim = false;
   S.video.srcObject = null;
-  /* the previous clip's blob keeps the whole file resident until it is revoked */
-  if(S.objUrl){ try{ URL.revokeObjectURL(S.objUrl); }catch(e){} }
-  S.objUrl = URL.createObjectURL(f);
+  const ent = mediaEnsure(f, opts);
+  S.objUrl = ent.url; S.mediaId = ent.id;
   S.video.src = S.objUrl;
   S.name = f.name;
   S.speed = 1;
@@ -122,7 +123,7 @@ function handleFile(f, ch){
   S.mode = "file";
   if(ch === "A"){ hookVideoAudio(); applyMute(); }
   syncChanInputUI();
-  toast("Channel "+ch+": "+f.name+" ("+(f.size/1048576).toFixed(0)+" MB, streaming from disk)");
+  if(!(opts && opts.quiet)) toast("Channel "+ch+": "+f.name+" ("+(f.size/1048576).toFixed(0)+" MB, streaming from disk)");
   setTimeout(()=>{
     if(S.mode==="file" && S.video.readyState < 2)
       toast("This browser can't decode that codec — try Chrome, or convert to H.264/WebM", true);
@@ -574,6 +575,8 @@ const noiseImg = noiseCtx.createImageData(240,135);
 function drawPattern(S, t){
   const pat = S.pat, w = S.patCanvas.width, h = S.patCanvas.height;
   const patternType = S.pattern;
+  /* "black": a channel with nothing on it, which a take can ask for */
+  if(patternType === "black"){ pat.fillStyle = "#000"; pat.fillRect(0, 0, w, h); return; }
   if(patternType === "bars"){
     const bars = ["#c0c0c0","#c0c000","#00c0c0","#00c000","#c000c0","#c00000","#0000c0"];
     const bw = w/bars.length;
@@ -1051,5 +1054,236 @@ function copySource(from, to){
     B.video.play().catch(()=>{});
   }
   B.has = A.has;
+  B.mediaId = A.mediaId; B.objUrl = A.objUrl;
   syncChanInputUI();
 }
+
+/* ---------------- media bin ----------------
+   Every clip and still loaded in this session, kept by what it IS rather than
+   what it is called: the key is a hash of its content, the same hash any other
+   program computes for the same file (BENDR_INTERCHANGE.contentHash). A file
+   that is already here is never read, decoded or sent again, wherever it comes
+   from: dropped twice, named differently, or arriving from another app that
+   has asked first which hashes BENDR already holds.
+
+   An entry exists from the moment a file is loaded, under a provisional id; the
+   hash follows a moment later (it means reading the file) and the entry is
+   filed under it then. A patch refers to media by that hash, so a patch saved
+   in one session finds its footage again in the next, and anything missing is
+   listed by name and size so the right file can be dropped back on. */
+const mediaBin = new Map();          /* id -> entry */
+const mediaByHash = new Map();       /* hash -> entry */
+let mediaSeq = 0;
+function mediaRefOf(e){
+  const r = {id:e.id, name:e.name, hash:e.hash || "", mime:e.mime || "", bytes:e.bytes || 0, kind:e.kind};
+  if(e.animated) r.animated = true;
+  return r;
+}
+/* the entry for a file, made if need be; the hash is filled in behind it */
+function mediaEnsure(f, opts){
+  opts = opts || {};
+  if(opts.mediaId && mediaBin.has(opts.mediaId)) return mediaBin.get(opts.mediaId);
+  for(const e of mediaBin.values()) if(e.file === f) return e;
+  const e = {id: opts.hash || ("local"+(++mediaSeq)), name: f.name || "media", hash: opts.hash || "",
+             mime: f.type || "", bytes: f.size || 0, kind: BI.mediaKindOf(f.name, f.type),
+             file: f, url: URL.createObjectURL(f), at: Date.now()};
+  if(IMG_ANIM_RE.test(e.name)) e.animated = true;
+  if(opts.hash && mediaByHash.has(opts.hash)){ URL.revokeObjectURL(e.url); return mediaByHash.get(opts.hash); }
+  mediaBin.set(e.id, e);
+  if(e.hash) mediaByHash.set(e.hash, e);
+  else mediaHashLater(e);
+  refreshMediaUI();
+  return e;
+}
+const mediaHashing = new Map();      /* id -> promise of the hash */
+function mediaHashLater(e){
+  if(mediaHashing.has(e.id)) return mediaHashing.get(e.id);
+  const pr = BI.contentHash(e.file).then(r=>{
+    const old = e.id;
+    const dup = mediaByHash.get(r.hash);
+    e.hash = r.hash;
+    if(dup && dup !== e){
+      /* the same footage twice: keep the first entry and point everything at it */
+      for(const ch of CHANNELS) if(SRC[ch].mediaId === old){ SRC[ch].mediaId = dup.id; }
+      mediaBin.delete(old);
+      URL.revokeObjectURL(e.url);
+      for(const ch of CHANNELS) if(SRC[ch].objUrl === e.url){
+        SRC[ch].objUrl = dup.url;
+        if(SRC[ch].still && SRC[ch].img) SRC[ch].img.src = dup.url;
+        else { const t = SRC[ch].video.currentTime; SRC[ch].video.src = dup.url; try{ SRC[ch].video.currentTime = t; }catch(x){} SRC[ch].video.play().catch(()=>{}); }
+      }
+      mediaRetarget(old, dup.id);
+      refreshMediaUI();
+      return dup.hash;
+    }
+    mediaBin.delete(old);
+    e.id = r.hash;
+    mediaBin.set(e.id, e);
+    mediaByHash.set(e.hash, e);
+    for(const ch of CHANNELS) if(SRC[ch].mediaId === old) SRC[ch].mediaId = e.id;
+    mediaRetarget(old, e.id);
+    refreshMediaUI();
+    return e.hash;
+  }).catch(err=>{ console.warn("media hash failed", err); return ""; })
+    .finally(()=>mediaHashing.delete(e.id));
+  mediaHashing.set(e.id, pr);
+  return pr;
+}
+/* a provisional id that has become a hash: anything recorded under the old
+   name (the take's source table) follows it */
+function mediaRetarget(from, to){
+  if(typeof perfRec === "undefined") return;
+  for(const s of perfRec.sources) if(s && s.kind === "file" && s.media === from) s.media = to;
+}
+/* wait for every hash in flight, so a save names footage by what it is */
+function mediaSettle(){ return Promise.all([...mediaHashing.values()]); }
+/* add bytes that arrived from elsewhere, already identified by their hash */
+function mediaAddBlob(blob, ref){
+  ref = BI.mediaRefNormalize(ref) || {};
+  const key = ref.hash || ref.id;
+  if(key && mediaByHash.has(key)) return mediaByHash.get(key);
+  if(key && mediaBin.has(key)) return mediaBin.get(key);
+  const f = (typeof File === "function" && !(blob instanceof File))
+    ? new File([blob], ref.name || "media", {type: ref.mime || blob.type || ""}) : blob;
+  return mediaEnsure(f, {hash: ref.hash || ""});
+}
+function mediaHas(hashOrId){ return mediaByHash.has(hashOrId) || mediaBin.has(hashOrId); }
+function mediaGet(hashOrId){ return mediaByHash.get(hashOrId) || mediaBin.get(hashOrId) || null; }
+function mediaInUse(){
+  const used = new Set();
+  for(const ch of CHANNELS) if(SRC[ch].mode === "file" && SRC[ch].mediaId) used.add(SRC[ch].mediaId);
+  if(typeof perfRec !== "undefined") for(const s of perfRec.sources) if(s && s.kind === "file" && s.media) used.add(s.media);
+  if(typeof perfRec !== "undefined" && perfRec.audio && perfRec.audio.media) used.add(perfRec.audio.media);
+  return used;
+}
+/* let go of everything no channel and no take refers to */
+function mediaForgetUnused(){
+  const used = mediaInUse();
+  let n = 0;
+  for(const [id, e] of [...mediaBin]){
+    if(used.has(id)) continue;
+    try{ URL.revokeObjectURL(e.url); }catch(x){}
+    mediaBin.delete(id); if(e.hash) mediaByHash.delete(e.hash); n++;
+  }
+  refreshMediaUI();
+  return n;
+}
+/* media a patch names that is not here: the relink list */
+let mediaWanted = [];                /* refs, from the last patch loaded */
+function mediaMissing(){
+  return mediaWanted.filter(r=>!mediaHas(r.hash || r.id) && !mediaHas(r.id));
+}
+/* Dropped files that answer the relink list. A file matches by hash first,
+   then by name and size (the file was renamed, or the hash is still being
+   worked out); once matched, whatever was waiting on it loads. */
+async function mediaRelink(files){
+  const want = mediaMissing();
+  if(!want.length) return [];
+  const got = [];
+  for(const f of files){
+    let ref = want.find(r=>r.name === f.name && (!r.bytes || r.bytes === f.size));
+    let hash = "";
+    try{ hash = (await BI.contentHash(f)).hash; }catch(e){}
+    const byHash = want.find(r=>r.hash && r.hash === hash);
+    if(byHash) ref = byHash;
+    if(!ref) continue;
+    const e = mediaEnsure(f, {hash: hash || ref.hash});
+    if(ref.id !== e.id){ mediaBin.set(ref.id, e); }
+    got.push({ref, file:f});
+  }
+  if(got.length) mediaResolveWaiting();
+  refreshMediaUI();
+  return got;
+}
+/* channels whose saved file source was waiting for its media */
+const srcWaiting = {};               /* ch -> spec */
+function mediaResolveWaiting(){
+  for(const ch of CHANNELS){
+    const spec = srcWaiting[ch];
+    if(spec && mediaGet(spec.media)){ delete srcWaiting[ch]; applySourceSpec(ch, spec, {quiet:true}); }
+  }
+}
+
+/* ---------------- source specs ----------------
+   What a channel is looking at, in terms another program can write and a take
+   can record (BENDR_INTERCHANGE.sourceNormalize describes the shape). */
+function currentSourceSpec(ch){
+  const S = SRC[ch];
+  const m = S.mode;
+  if(m === "pattern") return {kind:"pattern", pattern:S.pattern};
+  if(m === "synth") return {kind:"synth", gen:Object.assign({}, genMode[ch] || {shape:0, wave:0, col:1})};
+  if(m === "text") return {kind:"text", text:Object.assign({}, S.text)};
+  if(m === "glsl") return {kind:"glsl", code:S.glsl, f0:S.glslF0, f2:S.glslF2};
+  if(m === "feed") return {kind:"feed", feed:S.feed};
+  if(m === "file"){
+    const o = {kind:"file", media: S.mediaId || S.name || "", speed: S.speed};
+    if(S.still) o.still = true;
+    if(S.stillAnim) o.animated = true;
+    if(!S.still && S.video && S.video.loop === false) o.loop = false;
+    return o;
+  }
+  return {kind:"none"};
+}
+/* Put a source on a channel. For a file, the footage has to be in the bin; if
+   it is not, the channel waits for it (it is on the relink list) and says so. */
+function applySourceSpec(ch, spec, opts){
+  spec = BI.sourceNormalize(spec);
+  opts = opts || {};
+  if(!spec) return false;
+  const S = SRC[ch];
+  if(spec.kind !== "file") delete srcWaiting[ch];
+  if(spec.kind === "file"){
+    const e = mediaGet(spec.media);
+    if(!e){ srcWaiting[ch] = spec; if(!opts.quiet) toast("Channel "+ch+" is waiting for "+(spec.media||"its footage")+" — drop the file on the window", true); return false; }
+    const same = S.mode === "file" && S.mediaId === e.id;
+    if(!same){
+      if(e.kind === "image") handleImageFile(e.file, ch, {mediaId:e.id, quiet:true});
+      else handleFile(e.file, ch, {mediaId:e.id, quiet:true});
+    }
+    if(!S.still){
+      setSpeed(spec.speed || 1, ch);
+      S.video.loop = spec.loop !== false;
+      if(opts.at !== undefined && isFinite(opts.at)){
+        const want = (spec.in || 0) + opts.at*(spec.speed || 1);
+        const seek = ()=>{ try{ const d = S.video.duration; S.video.currentTime = (d && isFinite(d)) ? (S.video.loop ? want % d : Math.min(want, d - 0.001)) : want; }catch(x){} };
+        if(S.video.readyState >= 1) seek(); else S.video.addEventListener("loadedmetadata", seek, {once:true});
+      }
+    }
+    return true;
+  }
+  stopCam(ch);
+  if(S.mode === "file"){ try{ S.video.pause(); }catch(e){} S.still = false; S.stillAnim = false; }
+  if(spec.kind === "none"){ S.mode = "pattern"; S.pattern = "black"; S.name = "none"; }
+  if(spec.kind === "pattern"){ S.mode = "pattern"; S.pattern = spec.pattern; S.name = "pattern"; }
+  if(spec.kind === "synth"){ S.mode = "synth"; S.name = "synth"; genMode[ch] = Object.assign({shape:0, wave:0, col:1}, spec.gen || {}); }
+  if(spec.kind === "text"){ S.mode = "text"; S.name = "text"; Object.assign(S.text, spec.text || {}); }
+  if(spec.kind === "glsl"){
+    S.mode = "glsl"; S.name = "glsl";
+    if(S.glsl !== spec.code || S.glslF0 !== spec.f0 || S.glslF2 !== spec.f2){ S.glsl = spec.code; S.glslF0 = spec.f0 || "none"; S.glslF2 = spec.f2 || "none"; S.glslProg = null; S.glslErr = ""; }
+  }
+  if(spec.kind === "feed"){ S.mode = "feed"; S.feed = spec.feed; S.name = "feed"; }
+  if(spec.clock !== undefined) S.patClock = spec.clock;
+  if(!opts.noUI) syncChanInputUI();
+  return true;
+}
+/* Clear everything a channel remembers from frame to frame: the feedback and
+   delay buffers, the sync model, the shake. A take marks the places a source
+   starts again from nothing, so a replay is the same every time. */
+function flushChannelState(ch){
+  const c = chanRT[ch];
+  if(c && c.allocated){
+    for(const k in c){ const rt = c[k]; if(rt && rt.fbo && rt.tex && typeof clearRT === "function") clearRT(rt); }
+    if(c.ring){ for(const rt of c.ring) if(rt && rt.fbo) clearRT(rt); c.ringW = 0; c.ringFilled = 0; }
+    c.flowLast = -99;
+    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+  }
+  if(typeof autoGain !== "undefined") autoGain[ch] = 1;
+  if(typeof vrollpos !== "undefined") vrollpos[ch] = 0;
+  if(typeof humpos !== "undefined") humpos[ch] = 0;
+  if(typeof syncState !== "undefined") delete syncState[ch];
+  if(typeof shakeT !== "undefined") shakeT[ch] = 0;
+  if(typeof shakeOff !== "undefined" && shakeOff[ch]){ shakeOff[ch].x = 0; shakeOff[ch].y = 0; }
+  SRC[ch].glslFrame = 0;
+}
+let mediaUI = null;
+function refreshMediaUI(){ if(typeof renderMediaPanel === "function") renderMediaPanel(); }

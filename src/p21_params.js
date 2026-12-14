@@ -1,7 +1,9 @@
 /* The build version, in exactly one place. It used to be typed into two spots
    in the markup, which is a guarantee that one day it will say the wrong
    thing on a build that shipped. build.py reads this and prints it. */
-const BENDR_VERSION = "v38.8";
+const BENDR_VERSION = "v39.0";
+/* the shared formats and maths (p19), by a short name */
+const BI = BENDR_INTERCHANGE;
 
 /* ---------------- parameter registry ---------------- */
 /* The panel is laid out in four zones. MIX sits under the channel buttons and
@@ -38,6 +40,10 @@ const SECTIONS = [
   {id:"codec",    name:"CODEC MOSH",        cls:"mag",  zone:"outdock"},
   {id:"crt",      name:"CRT DISPLAY",       cls:"cyan", zone:"outdock"},
   {id:"overlay",  name:"OUTPUT OVERLAY",    cls:"cyan", zone:"outdock"},
+  /* the last two things that happen to the picture: a colour grade over the
+     finished frame, and a guard on the frame's outer boundary */
+  {id:"grade",    name:"GRADE",             cls:"mag",  zone:"outdock"},
+  {id:"guard",    name:"FRAME GUARD",       cls:"cyan", zone:"outdock"},
 
   /* morph lives on the PERFORM tab with the snapshots and the recorder,
      because it is the same job: recalling states while it runs */
@@ -519,5 +525,39 @@ const PDEF = [
   ["osdShow","DECK DISPLAY","overlay",0,1,0],
   ["osdSize","DISPLAY SIZE","overlay",0.4,2,1],
   ["osdGlow","DISPLAY GLOW","overlay",0,1,0.5],
+  /* GRADE: a colour grade over the finished frame. Every default is neutral,
+     and a neutral grade draws nothing at all. The integer-valued rows are
+     choices (an order, a channel, a method, a pattern) that can still be
+     modulated, recorded and learned like any other control. */
+  ["gradeMix","AMOUNT","grade",0,1,1],
+  ["gradeExposure","EXPOSURE","grade",-4,4,0],
+  ["gradeBlack","BLACK LEVEL","grade",-0.5,0.5,0],
+  ["gradeWhite","WHITE LEVEL","grade",0.25,2,1],
+  ["gradeContrast","CONTRAST","grade",0,3,1],
+  ["gradeBright","BRIGHTNESS","grade",-1,1,0],
+  ["gradeGamma","GAMMA","grade",0.2,4,1],
+  ["gradeSat","SATURATION","grade",0,2.5,1],
+  ["gradeVib","VIBRANCE","grade",-1,2,0],
+  ["gradeHue","HUE ROTATE","grade",-0.5,0.5,0],
+  ["gradeCycle","HUE CYCLE","grade",-2,2,0],
+  ["gradeR","RED GAIN","grade",0,3,1],
+  ["gradeG","GREEN GAIN","grade",0,3,1],
+  ["gradeB","BLUE GAIN","grade",0,3,1],
+  ["gradeWarmth","WARMTH","grade",-1,1,0],
+  ["gradeTint","TINT","grade",-1,1,0],
+  ["gradeSwap","CHANNEL SWAP","grade",0,1,0],
+  ["gradeSwapOrder","SWAP ORDER","grade",0,5,1],
+  ["gradeIso","CHANNEL ISOLATE","grade",0,1,0],
+  ["gradeIsoCh","ISOLATE CHANNEL","grade",0,2,0],
+  ["gradeFalse","FALSE COLOUR","grade",0,1,0],
+  ["gradeThresh","THRESHOLD","grade",0,1,0],
+  ["gradeSpot","SPOT HUE","grade",0,1,0],
+  ["gradeGradMap","GRADIENT MAP","grade",0,1,0],
+  ["gradePal","PALETTE","grade",0,1,0],
+  ["gradePalMethod","PALETTE METHOD","grade",1,5,1],
+  ["gradePalSmooth","MAP SMOOTH","grade",0,1,1],
+  ["gradeRestrict","RESTRICT","grade",0,1,0],
+  ["gradeDither","DITHER","grade",0,1,0],
+  ["gradeDitherKind","DITHER PATTERN","grade",0,3,1],
 ];
 

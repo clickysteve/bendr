@@ -522,6 +522,8 @@ function applyParams(dt){
       else chanCur[ch][id] = Math.min(p.max, Math.max(p.min, chanCur[ch][id]));
     }
   }
+  /* FRAME GUARD last of all, on the values everything else has written */
+  if(!secBypass.guard) guardApplyParams();
 }
 
 /* ---------------- audio ---------------- */
@@ -1457,7 +1459,7 @@ const STRIP_PARAMS = new Set(["abMix","cdMix","busMix"]);
    and PRESET MORPH is a tool that moves other controls rather than a thing in
    the signal path. */
 const BYPASS_SECS = new Set(["mixer","mixer2","mixerM","layers","frame","time","feedback",
-                             "keyer","field","codec","crt","overlay"]);
+                             "keyer","field","codec","crt","overlay","grade","guard"]);
 /* For most sections the default IS the neutral, because an effect defaults to
    an amount of zero and everything else in it is only a shape. The display is
    the exception: it ships with a tube already on, so its defaults are a look
@@ -2483,6 +2485,7 @@ function openModMenu(ev, p){
     };
     m.appendChild(b);
   }
+  takeMenuItems(m, p);
   document.body.appendChild(m);
   /* measure it rather than assuming: the menu grows with however many
      modulators and taps exist, and it must not open off the bottom */
@@ -2807,6 +2810,8 @@ function resetSection(id){
   if(id==="mixer"){ mixMode=0; wipeInv=false; const sm=document.getElementById("selMixMode"); if(sm) sm.value=0; }
   if(id==="frame"){ edgeMode=0; }
   if(id==="keyer"){ keyChroma=false; showKeyMatte=false; }
+  if(id==="grade"){ gradePalette = []; gradeHuePhase = 0; refreshGradeUI(); }
+  if(id==="guard"){ frameGuard = BI.guardDefault("free"); for(const c of CHANNELS) delete frameGuardCh[c]; bumpParams(); refreshGuardUI(); }
   refreshUI(); refreshToggles();
 }
 
@@ -2966,6 +2971,54 @@ function buildPerformDock(){
   cb.onclick = ()=>{ perfClear(); toast("Take cleared"); };
   rowB.appendChild(rb); rowB.appendChild(pb); rowB.appendChild(lb); rowB.appendChild(cb);
   colB.appendChild(rowB);
+  /* editing a take without erasing it */
+  const rowE = document.createElement("div"); rowE.className = "trow"; rowE.style.minWidth = "300px";
+  const db = document.createElement("button"); db.id = "perfDubBtn"; db.textContent = "OVERDUB";
+  attachTip(db, "OVERDUB",
+    "While a take plays, any control you touch is taken over: playback stops moving it and leaves everything else running. With OVERDUB on, what you do with it is written into the take when you let go of it with RELEASE, over the stretch you held it, and the take carries on from there exactly as it was.",
+    "With OVERDUB off, taking over is a rehearsal: RELEASE hands the control back and the take is unchanged.");
+  db.onclick = ()=>{ perfRec.dub = !perfRec.dub; refreshPerfUI(); };
+  const hb = document.createElement("button"); hb.id = "perfRelBtn"; hb.textContent = "RELEASE";
+  attachTip(hb, "RELEASE", "Hands every control you have taken over back to the take. Right-click a single control to release just that one.");
+  hb.onclick = ()=>perfReleaseAll(false);
+  const ib = document.createElement("button"); ib.textContent = "IN";
+  attachTip(ib, "LOOP IN", "Marks the start of a passage at the playhead. With LOOP on, playback goes round just the passage between IN and OUT.");
+  ib.onclick = perfSetIn;
+  const ob = document.createElement("button"); ob.textContent = "OUT";
+  attachTip(ob, "LOOP OUT", "Marks the end of the passage at the playhead.");
+  ob.onclick = perfSetOut;
+  const xb = document.createElement("button"); xb.textContent = "\u2715";
+  attachTip(xb, "WHOLE TAKE", "Forgets the passage: LOOP goes round the whole take again.");
+  xb.onclick = perfClearRange;
+  rowE.appendChild(db); rowE.appendChild(hb); rowE.appendChild(ib); rowE.appendChild(ob); rowE.appendChild(xb);
+  colB.appendChild(rowE);
+  const sc = document.createElement("input"); sc.type = "range"; sc.id = "perfScrub";
+  sc.min = 0; sc.max = 1; sc.step = 1/PERF_HZ; sc.value = 0; sc.style.width = "300px";
+  attachTip(sc, "TAKE POSITION", "Where the take is. Drag to move through it: every control, and the source on every channel, jumps to where the take had them.",
+    "A feedback loop's memory starts again at a jump, because what it held came from frames that were not drawn.");
+  sc.addEventListener("input", ()=>{ if(perfRec.data.length) perfSeek(parseFloat(sc.value)); });
+  colB.appendChild(sc);
+  const mk = document.createElement("select"); mk.id = "perfMarks"; mk.style.maxWidth = "300px";
+  attachTip(mk, "MARKS", "Named places in the take (a take from another app marks its shots here). Pick one to jump to it.",
+    "LOOP MARK sets the passage to the marked stretch the playhead is in.");
+  mk.onchange = ()=>{
+    const i = parseInt(mk.value);
+    if(!isNaN(i) && perfRec.marks[i]){
+      const a = perfRec.marks[i].t, b = perfRec.marks[i+1] ? perfRec.marks[i+1].t : perfRec.len;
+      perfSeek(a);
+    }
+    mk.value = "";
+  };
+  const lm = document.createElement("button"); lm.textContent = "LOOP MARK";
+  attachTip(lm, "LOOP MARK", "Sets the loop passage to the marked stretch the playhead is in, and turns LOOP on.");
+  lm.onclick = ()=>{
+    const ms = perfRec.marks; if(!ms.length) return;
+    let i = 0; for(let j=0;j<ms.length;j++) if(ms[j].t <= perfRec.t + 1e-6) i = j;
+    perfRec.range = [ms[i].t, ms[i+1] ? ms[i+1].t : perfRec.len]; perfRec.loop = true; perfChanged(); refreshPerfUI();
+  };
+  const rowM = document.createElement("div"); rowM.className = "trow";
+  rowM.appendChild(mk); rowM.appendChild(lm);
+  colB.appendChild(rowM);
   const stt = document.createElement("div");
   stt.id = "perfState";
   stt.style.cssText = "color:var(--cyan); font-size:11px; letter-spacing:2px; padding:5px 0 0;";
@@ -2978,6 +3031,7 @@ function buildPerformDock(){
 
   host.appendChild(colA); host.appendChild(colG); host.appendChild(colB); host.appendChild(note);
   refreshSnapUI(); refreshPerfUI();
+  if(typeof buildMediaUI === "function" && typeof mediaBin !== "undefined"){ buildMediaUI(); refreshMarksUI(); }
 }
 
 /* anything that reads better underneath the section's own controls */
@@ -3052,6 +3106,8 @@ function sectionExtrasAfter(id, d){
   }
 }
 function sectionExtras(id, d){
+  if(id==="grade"){ gradeExtras(d); return; }
+  if(id==="guard"){ guardExtras(d); return; }
   if(id==="layers"){
     /* ---- the crosspoint ----
        Four channels down the side, four layers across, and a cell where they
@@ -4154,4 +4210,30 @@ function onMidi(e){
     const r = uiRefs[pid];
     if(r){ r.slider.value = v; setReadout(r.val, fmt(p,v)); }
   }
+}
+
+/* The take's own entries on a control's menu: hand it back, hold it still for
+   the whole take, or put back the movement it was first recorded with. Only
+   shown when there is a take and it has something to say about this control. */
+function takeMenuItems(m, p){
+  if(!perfRec.data.length) return;
+  const keys = perfKeysFor(p);
+  const held = keys.filter(k=>perfRec.held.has(k));
+  const moves = keys.filter(k=>perfTakeMoves(k));
+  const orig = perfRec.orig ? keys.filter(k=>BI.takeLane(perfRec.orig, k).length > 1 || moves.indexOf(k) >= 0) : [];
+  if(!held.length && !moves.length && !orig.length) return;
+  const sep = document.createElement("div"); sep.className = "mmsep"; sep.textContent = "TAKE";
+  m.appendChild(sep);
+  const item = (label, tip, fn)=>{
+    const b = document.createElement("div"); b.className = "mmrow";
+    b.textContent = label; attachTip(b, label, tip);
+    b.onclick = e=>{ e.stopPropagation(); fn(); closeModMenu(); };
+    m.appendChild(b);
+  };
+  if(held.length) item("RELEASE TO TAKE", "Hands this control back to the take"+(perfRec.dub ? ", writing in what you did with it while you held it." : "."),
+    ()=>{ for(const k of held) perfRelease(k); });
+  if(moves.length) item("CLEAR ITS MOVEMENT", "The take stops moving this control: it holds where it is now for the whole take. Everything else in the take is untouched, and RESTORE puts the movement back.",
+    ()=>{ for(const k of moves) perfClearKey(k); toast("Cleared "+p.name+" from the take"); });
+  if(orig.length) item("RESTORE ORIGINAL MOVEMENT", "Puts back this control's movement as the take was first recorded or imported, undoing any overdub or clear on it.",
+    ()=>{ for(const k of orig) perfRestoreKey(k); toast("Restored "+p.name+"'s original movement"); });
 }

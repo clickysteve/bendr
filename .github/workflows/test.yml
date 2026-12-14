@@ -1,0 +1,27 @@
+# Tests only: builds, checks the built files are committed, runs the suite.
+# Deploys stay manual (pages.yml).
+name: test
+on:
+  push:
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Build
+        run: python3 build.py
+      - name: The built files are the ones committed
+        run: git diff --exit-code -- index.html bendr-interchange.mjs
+      - name: Install Playwright
+        run: |
+          npm install --no-save --no-package-lock playwright@1
+          npx playwright install --with-deps chromium
+      - name: Test
+        run: node --test --test-concurrency=1 tests/*.test.mjs

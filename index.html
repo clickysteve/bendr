@@ -937,6 +937,26 @@ body:not(.topo-layers) #dockBody > #layerdock.on ~ #layTopoNote{display:flex;}
 .pfcol h4{font-size:8px; letter-spacing:2px; color:var(--dim); padding-bottom:3px;}
 .snapgrid{display:grid; grid-template-columns:repeat(4,54px); gap:6px;}
 .pfnote{color:var(--dim); font-size:8.5px; line-height:1.5; max-width:340px; flex:1 1 260px;}
+/* GRADE: the palette row */
+.gradepal{display:flex; flex-direction:column; gap:4px; padding:2px 0 6px;}
+.palsw{display:flex; flex-wrap:wrap; gap:3px; min-height:22px; align-items:center;}
+.palcell{width:22px; height:20px; padding:0; border:1px solid var(--line); background:none; cursor:pointer;}
+.paldim{color:var(--dim); font-size:8.5px; letter-spacing:1.5px;}
+/* FRAME GUARD: the switches */
+.guardbox{display:flex; flex-direction:column; gap:5px; padding:2px 0 4px;}
+.guardgrid{display:grid; grid-template-columns:repeat(auto-fill,minmax(150px,1fr)); gap:3px;}
+.guardcell{font-size:8.5px; letter-spacing:1px; text-align:left; padding:3px 6px; min-height:22px;}
+.guardcell.held{color:var(--mag); border-color:var(--mag);}
+.guardcell.manual{text-decoration:underline;}
+.guardcell:disabled{opacity:.45;}
+.guardnote{color:var(--dim); font-size:8.5px; line-height:1.5;}
+/* a control the take is not moving because you have taken it over */
+.prow.held > label{color:var(--amber);}
+.prow.held > label::after{content:" \25cf"; color:var(--amber);}
+/* the media bin */
+.mediapanel{display:flex; flex-direction:column; gap:2px; max-height:120px; overflow:auto; min-width:260px;}
+.mediarow{font-size:8.5px; letter-spacing:.5px; white-space:nowrap; color:var(--txt);}
+.mediarow.missing{color:var(--red);}
 #textdock .edrow{display:flex; align-items:center; gap:8px; padding:5px 0; flex-wrap:wrap;}
 #textdock label{font-size:8.5px; letter-spacing:1.5px; color:var(--dim); white-space:nowrap;}
 #textdock input[type=range]{flex:1 1 80px; min-width:60px;}
@@ -1724,6 +1744,666 @@ audio,video{display:none;}
 /* ============================================================
    BENDR — single-file circuit-bent video processor
    ============================================================ */
+/* ---------------- BENDR interchange ----------------
+   The part of BENDR other programs share. It is pure: no DOM, no WebGL, no
+   timers and no globals from the rest of the build, so the same file runs
+   inside the instrument (concatenated first, like every other part) and on
+   its own as bendr-interchange.mjs (build.py writes it), where another
+   application, a test or a server can import it.
+
+   What lives here is what both sides of a hand-off must agree on exactly:
+
+     FORMATS        the patch and performance format versions and key grammar
+     GRADE          the colour grade: its uniforms, worked out from parameters
+     FRAME GUARD    frame protection and edge handling, as parameter rewrites
+     TAKES          reading, sampling and editing performance takes
+     MEDIA          content hashes and media references
+
+   Anything here is a public contract: see docs/INTERCHANGE.md. A change that
+   would make an older reader misread a file bumps the relevant version. */
+const BENDR_INTERCHANGE = (function(){
+  "use strict";
+
+  /* ---- formats ---- */
+  const FORMAT = {
+    patch: 5,          /* {app:"bendr", v:5, ...}: every later field is optional */
+    perf: 2,           /* perfV: 2 adds sources, switches, macros and marks */
+    api: 1,            /* window.BENDR_API.api */
+    module: 1          /* this file's own exports */
+  };
+  const CHANNELS = ["A","B","C","D"];
+
+  /* ---- small helpers ---- */
+  const clamp01 = v => Math.max(0, Math.min(1, v));
+  const num = (v, d) => (typeof v === "number" && isFinite(v)) ? v : d;
+  function clone(o){ return o === undefined ? undefined : JSON.parse(JSON.stringify(o)); }
+
+  /* ================================================================
+     GRADE
+     A colour grade drawn over the finished frame, after the display and
+     the overlay and after anything that feeds the picture back, so a grade
+     never compounds through a loop. The parameters are ordinary master
+     parameters (section "grade"); this works out the shader uniforms from
+     them. Every default is neutral, and a neutral grade draws nothing.
+     ================================================================ */
+  const GRADE_NEUTRAL = {
+    gradeMix:1, gradeExposure:0, gradeBlack:0, gradeWhite:1, gradeContrast:1, gradeBright:0,
+    gradeGamma:1, gradeSat:1, gradeVib:0, gradeHue:0, gradeR:1, gradeG:1, gradeB:1,
+    gradeWarmth:0, gradeTint:0, gradeCycle:0,
+    gradeSwap:0, gradeSwapOrder:1, gradeIso:0, gradeIsoCh:0, gradeFalse:0, gradeThresh:0,
+    gradeSpot:0, gradeGradMap:0, gradeRestrict:0, gradeDither:0, gradeDitherKind:1,
+    gradePal:0, gradePalMethod:1, gradePalSmooth:1
+  };
+  /* how each correction composes with the amount: toward its neutral value */
+  const GRADE_CORRECT = ["gradeExposure","gradeBlack","gradeWhite","gradeContrast","gradeBright",
+    "gradeGamma","gradeSat","gradeVib","gradeHue","gradeR","gradeG","gradeB","gradeWarmth","gradeTint"];
+  const GRADE_DAMAGE = ["gradeSwap","gradeIso","gradeFalse","gradeThresh","gradeGradMap",
+    "gradeRestrict","gradeDither","gradePal"];
+  const PAL_METHODS = ["NONE","GUIDE","MAP","RESTRICT","DITHER","TINT"];
+  const DITHER_KINDS = ["BAYER 2","BAYER 4","BAYER 8","NOISE"];
+  const SWAP_ORDERS = ["RGB","RBG","GRB","GBR","BRG","BGR"];
+  const ISO_CHANNELS = ["RED","GREEN","BLUE"];
+  /* eight colours of a home computer, for restriction with no palette given */
+  const DEFAULT_RESTRICT = ["#000000","#ffffff","#ff0055","#00e0ff","#ffe600","#2b00ff","#00c853","#ff7a00"];
+
+  function hexToRgb(h){
+    const s = String(h || "").replace("#","");
+    const n = parseInt(s.length === 3 ? s.split("").map(c=>c+c).join("") : s.slice(0,6), 16);
+    if(!isFinite(n)) return [0,0,0];
+    return [((n>>16)&255)/255, ((n>>8)&255)/255, (n&255)/255];
+  }
+  function rgbToHex(c){
+    return "#" + c.map(v=>Math.round(clamp01(v)*255).toString(16).padStart(2,"0")).join("");
+  }
+  /* OKLab to sRGB (0..1), for the spot colour */
+  function oklabToRgb(lab){
+    const L = lab[0], a = lab[1], b = lab[2];
+    const l_ = L + 0.3963377774*a + 0.2158037573*b;
+    const m_ = L - 0.1055613458*a - 0.0638541728*b;
+    const s_ = L - 0.0894841775*a - 1.2914855480*b;
+    const l = l_*l_*l_, m = m_*m_*m_, s = s_*s_*s_;
+    const lin = [
+      4.0767416621*l - 3.3077115913*m + 0.2309699292*s,
+      -1.2684380046*l + 2.6097574011*m - 0.3413193965*s,
+      -0.0041960863*l - 0.7034186147*m + 1.7076147010*s
+    ];
+    return lin.map(v=>{
+      const c = Math.max(0, Math.min(1, v));
+      return c <= 0.0031308 ? 12.92*c : 1.055*Math.pow(c, 1/2.4) - 0.055;
+    });
+  }
+  /* a strong colour at hue h: OKLCh, lightness 0.72, chroma 0.2 */
+  function spotRgb(h){
+    const a = h*2*Math.PI;
+    return oklabToRgb([0.72, 0.2*Math.cos(a), 0.2*Math.sin(a)]);
+  }
+  function lumaOf(c){ return c[0]*0.3 + c[1]*0.59 + c[2]*0.11; }
+  /* palettes travel as hex strings; the shader wants them sorted by lightness */
+  function sortedPalette(cols){
+    return (cols || []).slice(0, 32).map(hexToRgb).sort((a,b)=>lumaOf(a) - lumaOf(b));
+  }
+  function paletteString(cols){ return (cols || []).map(c=>String(c).toLowerCase()).join(","); }
+  function paletteFrom(s){
+    if(Array.isArray(s)) return s.filter(x=>/^#?[0-9a-f]{3,6}$/i.test(String(x))).map(x=>(x[0]==="#"?x:"#"+x).toLowerCase()).slice(0,32);
+    if(typeof s !== "string" || !s) return [];
+    return paletteFrom(s.split(/[\s,;]+/));
+  }
+
+  /* The grade's uniforms from its parameters: g(id) reads a parameter's
+     current value, pal is the palette (hex strings), hueTurns is any hue
+     already turned by HUE CYCLE. Returns null when the grade is neutral, in
+     which case nothing is drawn at all. */
+  function gradeUniforms(g, pal, hueTurns){
+    const v = id => num(g(id), GRADE_NEUTRAL[id]);
+    const a = clamp01(v("gradeMix"));
+    if(a <= 0) return null;
+    const c = id => { const n = GRADE_NEUTRAL[id]; return n + (v(id) - n)*a; };
+    const d = id => Math.max(0, v(id))*a;
+    const warm = c("gradeWarmth"), tint = c("gradeTint");
+    const gain = [
+      c("gradeR")*(1 + 0.22*warm)*(1 + 0.1*tint),
+      c("gradeG")*(1 - 0.2*tint),
+      c("gradeB")*(1 - 0.22*warm)*(1 + 0.1*tint)
+    ];
+    const cols = paletteFrom(pal);
+    const palAmt0 = d("gradePal");
+    const hasPal = cols.length > 0 && palAmt0 > 0;
+    let palMethod = hasPal ? Math.max(1, Math.min(5, Math.round(v("gradePalMethod")))) : 0;
+    let palAmt = hasPal ? clamp01(palAmt0) : 0;
+    let use = hasPal ? cols : [];
+    const restrict = d("gradeRestrict");
+    if(restrict > 0 && palMethod !== 3 && palMethod !== 4){
+      palMethod = d("gradeDither") > 0 ? 4 : 3;
+      palAmt = restrict;
+      if(!use.length) use = cols.length ? cols : DEFAULT_RESTRICT;
+    }
+    const sorted = sortedPalette(use);
+    const flat = [];
+    for(const s of sorted) flat.push(s[0], s[1], s[2]);
+    const u = {
+      exposure: c("gradeExposure"),
+      gain,
+      black: c("gradeBlack"),
+      white: c("gradeWhite"),
+      contrast: c("gradeContrast"),
+      bright: c("gradeBright"),
+      gamma: c("gradeGamma"),
+      sat: c("gradeSat"),
+      vib: c("gradeVib"),
+      hue: c("gradeHue") + (hueTurns || 0),
+      swap: Math.max(0, Math.min(5, Math.round(v("gradeSwapOrder")))),
+      swapAmt: 0,
+      iso: Math.max(0, Math.min(2, Math.round(v("gradeIsoCh")))),
+      isoAmt: d("gradeIso"),
+      falseCol: d("gradeFalse"),
+      thresh: d("gradeThresh"),
+      spot: spotRgb(v("gradeSpot")),
+      gradMap: d("gradeGradMap"),
+      palMethod,
+      palAmt,
+      palSmooth: v("gradePalSmooth"),
+      ditherKind: Math.max(0, Math.min(3, Math.round(v("gradeDitherKind")))),
+      ditherAmt: Math.max(d("gradeDither"), palMethod === 4 ? 1 : 0),
+      pal: flat,
+      palN: sorted.length
+    };
+    /* RGB is no swap at all, so it draws nothing rather than an identity pass */
+    u.swapAmt = u.swap ? d("gradeSwap") : 0;
+    return gradeIsNeutral(u) ? null : u;
+  }
+  function gradeIsNeutral(f){
+    const e = 1e-5;
+    return Math.abs(f.exposure) < e && Math.abs(f.gain[0]-1) < e && Math.abs(f.gain[1]-1) < e && Math.abs(f.gain[2]-1) < e &&
+      Math.abs(f.black) < e && Math.abs(f.white-1) < e && Math.abs(f.contrast-1) < e && Math.abs(f.bright) < e &&
+      Math.abs(f.gamma-1) < e && Math.abs(f.sat-1) < e && Math.abs(f.vib) < e && Math.abs(f.hue - Math.round(f.hue)) < e &&
+      f.swapAmt < e && f.isoAmt < e && f.falseCol < e && f.thresh < e && f.gradMap < e &&
+      (f.palMethod === 0 || f.palAmt < e) && f.ditherAmt < e;
+  }
+
+  /* ================================================================
+     FRAME GUARD
+     Keeps the picture a full-frame rectangle, or a clean boundary, while
+     every effect inside it carries on. Each feature is a group of parameters
+     that act on the OUTER boundary of the picture. One that is not allowed is
+     held at the value where it does nothing; one that is allowed but moves
+     the picture (rotation, position, shake, weave) is covered by the edge
+     fill. FREE changes nothing, and FREE is the default.
+     ================================================================ */
+  const GUARD_MODES = ["free","protected","strict"];
+  const GUARD_EDGES = ["overscan","mirror","wrap","clamp","black"];
+  /* BENDR's own frame edge modes: 0 black, 1 tile, 2 mirror */
+  const GUARD_EDGE_MODE = {black:0, overscan:0, clamp:0, mirror:2, wrap:1};
+  const GUARD_FEATURES = [
+    {id:"perspective", label:"PERSPECTIVE", ch:{scanPersp:0}, protected:false, strict:false,
+     tip:"The scan processor drawing its raster in perspective: the picture becomes a plane floating on black."},
+    {id:"rasterPerspective", label:"RASTER PERSPECTIVE", ch:{scanTiltX:0, scanTiltY:0}, protected:false, strict:false,
+     tip:"Tilting the scan processor raster towards or away from the viewer."},
+    {id:"scanTilt", label:"SCAN PROCESSOR TILT", ch:{scanSkew:0, scanCurve:0, scanWobAmt:0, scanLissa:0, scanCollapse:0}, protected:false, strict:false,
+     tip:"Skew, S-curve, wobble, Lissajous and collapse of the scan processor raster, which pull its edges in. The line displacement itself stays."},
+    {id:"frameRotation", label:"FRAME ROTATION", ch:{srcRot:0}, protected:true, strict:true, motion:true,
+     tip:"Rotating the whole source frame. Rotation of the content inside the frame (kaleidoscope, feedback) is internal and always allowed."},
+    {id:"frameSkew", label:"OUTER IMAGE SKEW", ch:{fbShearX:0, fbShearY:0}, protected:true, strict:false,
+     tip:"Feedback shear applied to the whole frame when it pulls the picture off its edges."},
+    {id:"framePosition", label:"FRAME POSITION", ch:{srcX:0, srcY:0}, protected:true, strict:true, motion:true,
+     tip:"Moving the source frame, including footage framing offsets."},
+    {id:"frameZoomOut", label:"FRAME ZOOM-OUT", protected:false, strict:false,
+     tip:"Shrinking the source frame below full size, which shows blanking round it."},
+    {id:"crtCurvature", label:"CRT CURVATURE", m:{curvature:0, hvSag:0}, protected:false, strict:false,
+     tip:"Barrel curvature of the tube and high-voltage sag."},
+    {id:"roundedCorners", label:"ROUNDED CORNERS", m:{cornerRound:0}, protected:false, strict:false,
+     tip:"The rounded mask of the picture tube."},
+    {id:"bezel", label:"BEZEL", m:{bezel:0}, protected:true, strict:false,
+     tip:"The monitor bezel drawn round the picture."},
+    {id:"glassReflections", label:"GLASS REFLECTIONS", m:{glassRefl:0, lensSmudge:0}, protected:true, strict:false,
+     tip:"Reflections and smudges on the glass in front of the picture."},
+    {id:"letterbox", label:"LETTERBOXING", m:{letterbox:0}, protected:false, strict:false,
+     tip:"Black bars top and bottom."},
+    {id:"pillarbox", label:"PILLARBOXING", m:{pillarbox:0}, protected:false, strict:false,
+     tip:"Black bars left and right."},
+    {id:"vignette", label:"VIGNETTE", m:{vignette:0}, protected:true, strict:false,
+     tip:"Darkening towards the edges."},
+    {id:"gateWeave", label:"GATE WEAVE", m:{gateWeave:0}, protected:true, strict:true, motion:true,
+     tip:"Film gate weave: the whole frame drifting in the projector."},
+    {id:"lensDistortion", label:"LENS DISTORTION", m:{lensDist:0}, protected:false, strict:false,
+     tip:"Barrel or pincushion distortion of the lens, which pulls the corners in."},
+    {id:"edgeMasking", label:"EDGE MASKING", ch:{edgeDmg:0}, protected:true, strict:false,
+     tip:"Tape edge damage that darkens the top and bottom of the frame."},
+    {id:"displayFurniture", label:"OVERSCAN / DISPLAY FURNITURE", m:{safeArea:0, osdShow:0}, protected:true, strict:false,
+     tip:"Safe-area guides and the deck on-screen display drawn over the picture."},
+    {id:"outerDisplacement", label:"OUTER FRAME DISPLACEMENT", protected:true, strict:true, motion:true,
+     tip:"Shake: the whole frame jumping about."},
+    {id:"rollingShutter", label:"ROLLING SHUTTER SKEW", m:{rollShutter:0}, protected:false, strict:false,
+     tip:"Rows of the whole frame sliding sideways."}
+  ];
+  const GUARD_BY_ID = {};
+  for(const f of GUARD_FEATURES) GUARD_BY_ID[f.id] = f;
+
+  function guardDefault(mode){
+    mode = GUARD_MODES.indexOf(mode) >= 0 ? mode : "free";
+    return {mode, allow:{}, edge: mode === "free" ? "black" : "overscan"};
+  }
+  /* tidy anything read from a file: unknown values are dropped, never guessed */
+  function guardNormalize(s){
+    if(!s || typeof s !== "object") return guardDefault("free");
+    const out = guardDefault(GUARD_MODES.indexOf(s.mode) >= 0 ? s.mode : "free");
+    if(GUARD_EDGES.indexOf(s.edge) >= 0) out.edge = s.edge;
+    else if(GUARD_EDGES.indexOf(s.edgeFill) >= 0) out.edge = s.edgeFill;
+    const al = s.allow || {};
+    for(const k in al) if(GUARD_BY_ID[k] && typeof al[k] === "boolean") out.allow[k] = al[k];
+    return out;
+  }
+  function guardAllowed(s, f){
+    if(!s || s.mode === "free") return true;
+    const v = s.allow && s.allow[f];
+    if(typeof v === "boolean") return v;
+    const d = GUARD_BY_ID[f];
+    if(!d) return true;
+    return s.mode === "strict" ? d.strict : d.protected;
+  }
+  function guardEdgeMode(s){ return (!s || s.mode === "free") ? 0 : GUARD_EDGE_MODE[s.edge] || 0; }
+  /* The frame stage, exactly: q = R(srcRot*pi)(uv-0.5)/8^srcZoom - 1.5(srcX,srcY) + shake,
+     then the aspect fit scales one axis by source aspect / raster aspect. The
+     raster is covered while |q| <= 0.5 on both axes. */
+  function coverNeed(c){
+    const a = c.rot*Math.PI;
+    const k = 0.5*(Math.abs(Math.cos(a)) + Math.abs(Math.sin(a)));
+    const m = Math.pow(8, c.zoom);
+    const sh = 0.09*Math.max(0, c.shake);
+    const fx = c.aspect < 1 ? 1/c.aspect : 1;
+    const fy = c.aspect > 1 ? c.aspect : 1;
+    return {ex:(k/m + Math.abs(c.x)*1.5 + sh)*fx, ey:(k/m + Math.abs(c.y)*1.5 + sh)*fy};
+  }
+  function covers(c){ const n = coverNeed(c); return n.ex <= 0.5 + 1e-4 && n.ey <= 0.5 + 1e-4; }
+  /* OVERSCAN: the smallest zoom at or above the given one that covers */
+  function overscan(c){
+    const out = Object.assign({}, c);
+    const a = c.rot*Math.PI;
+    const k = 0.5*(Math.abs(Math.cos(a)) + Math.abs(Math.sin(a)));
+    const sh = 0.09*Math.max(0, c.shake);
+    const fx = c.aspect < 1 ? 1/c.aspect : 1;
+    const fy = c.aspect > 1 ? c.aspect : 1;
+    const room = f => 0.5/f;
+    /* offsets leave room for at least a sliver of picture: 70% of the half frame */
+    const lim = (o, f) => { const mx = Math.max(0, (room(f)*0.7 - sh)/1.5); return Math.max(-mx, Math.min(mx, o)); };
+    out.x = lim(c.x, fx);
+    out.y = lim(c.y, fy);
+    const need = Math.max(k/Math.max(1e-3, room(fx) - Math.abs(out.x)*1.5 - sh), k/Math.max(1e-3, room(fy) - Math.abs(out.y)*1.5 - sh));
+    out.zoom = Math.min(1, Math.max(c.zoom, Math.log(need)/Math.log(8)));
+    return out;
+  }
+  /* CLAMP: keep the zoom (never below the size that fills) and scale movements back */
+  function clampCover(c){
+    const fx = c.aspect < 1 ? 1/c.aspect : 1;
+    const fy = c.aspect > 1 ? c.aspect : 1;
+    const zFill = Math.log(Math.max(fx, fy))/Math.log(8);
+    const base = Object.assign({}, c, {zoom: Math.max(c.zoom, zFill, 0)});
+    if(covers(base)) return base;
+    let lo = 0, hi = 1;
+    for(let i=0;i<24;i++){
+      const mid = (lo+hi)/2;
+      if(covers(Object.assign({}, base, {rot:c.rot*mid, x:c.x*mid, y:c.y*mid, shake:c.shake*mid}))) lo = mid; else hi = mid;
+    }
+    return Object.assign({}, base, {rot:c.rot*lo, x:c.x*lo, y:c.y*lo, shake:c.shake*lo});
+  }
+  /* Guard one channel's parameters in place. lim(id, v) clamps to the
+     parameter's range; aspect is the source's aspect over the raster's (1 for
+     anything generated). */
+  function guardChannel(p, s, aspect, lim){
+    if(!s || s.mode === "free") return;
+    lim = lim || ((id, v) => v);
+    for(const f of GUARD_FEATURES){
+      if(!f.ch || guardAllowed(s, f.id)) continue;
+      for(const k in f.ch) p[k] = f.ch[k];
+    }
+    if(!guardAllowed(s, "outerDisplacement")) p.shake = 0;
+    if(!guardAllowed(s, "frameZoomOut") && (p.srcZoom || 0) < 0) p.srcZoom = 0;
+    const c = {rot:p.srcRot || 0, zoom:p.srcZoom || 0, x:p.srcX || 0, y:p.srcY || 0, shake:p.shake || 0, aspect: aspect || 1};
+    if(covers(c)) return;
+    let out = null;
+    if(s.edge === "overscan") out = overscan(c);
+    else if(s.edge === "clamp") out = clampCover(c);
+    if(!out) return;   /* black: as allowed; mirror and wrap: the edge mode fills it */
+    p.srcRot = lim("srcRot", out.rot);
+    p.srcZoom = lim("srcZoom", out.zoom);
+    p.srcX = lim("srcX", out.x);
+    p.srcY = lim("srcY", out.y);
+    p.shake = lim("shake", out.shake);
+  }
+  function guardMaster(m, s){
+    if(!s || s.mode === "free") return;
+    for(const f of GUARD_FEATURES){
+      if(!f.m || guardAllowed(s, f.id)) continue;
+      for(const k in f.m) m[k] = f.m[k];
+    }
+    if(!guardAllowed(s, "lensDistortion") && (m.lensDist || 0) !== 0) m.lensDist = 0;
+  }
+  /* compact text form, for a performance key: "protected/overscan/frameRotation+,vignette-" */
+  function guardString(s){
+    if(!s) return "";
+    const al = Object.keys(s.allow || {}).sort().map(k=>k + (s.allow[k] ? "+" : "-")).join(",");
+    return s.mode + "/" + s.edge + (al ? "/" + al : "");
+  }
+  function guardParse(str){
+    if(!str || typeof str !== "string") return null;
+    const [mode, edge, al] = str.split("/");
+    const s = guardNormalize({mode, edge});
+    if(al) for(const t of al.split(",")){
+      const k = t.slice(0, -1), on = t.slice(-1) === "+";
+      if(GUARD_BY_ID[k]) s.allow[k] = on;
+    }
+    return s;
+  }
+
+  /* ================================================================
+     PERFORMANCE TAKES
+     A take is a list of keyframes {t, v, src?, reset?}: v holds only the
+     controls that changed at time t. Keys:
+       "A:id" .. "D:id"   a channel parameter          "M:id"  a master one
+       "#name"            a switch (see SWITCHES)        "@id"   a macro value
+     A keyframe's src maps channels to an index in the patch's perfSources,
+     and reset lists channels whose temporal state starts again there.
+     Version 1 takes are the same list without src, reset, macros or the
+     version 2 switches, and play exactly as before.
+     ================================================================ */
+  /* "#name" keys. The six bends (sync, roll, rainbow, drop, melt, kill) are
+     switches too, held or not, and keep their own names: nothing here may
+     reuse one of them. */
+  const BENDS = ["sync","roll","rainbow","drop","melt","kill"];
+  const SWITCHES = {
+    /* version 1 */
+    mix:"mixMode", mix2:"mixMode2", mixM:"mixModeM", wrap:"fbWrap", nl:"fbNL", blend:"fbBlend",
+    mir:"fbMirror", ff:"flowField", fe:"flowEdge", model:"outModel", field:"fieldSrc",
+    /* version 2 */
+    mixB:"mixBlend", mixB2:"mixBlend2", mixBM:"mixBlendM", mixK:"mixKey", mixK2:"mixKey2", mixKM:"mixKeyM",
+    inv:"wipeInv", inv2:"wipeInv2", invM:"wipeInvM", meltMd:"meltMode", meltMd2:"meltMode2", meltMdM:"meltModeM",
+    edge:"edgeMode", fbinv:"fbInvert", flip:"fbFlip", il:"ilMode", osd:"osdMode", kc:"keyChroma",
+    topo:"mixTopo", act:"activeChan", b1a:"busSrc.b1.0", b1b:"busSrc.b1.1", b2a:"busSrc.b2.0", b2b:"busSrc.b2.1",
+    pal:"gradePalette", fg:"frameGuard"
+  };
+  function parseKey(k){
+    const c0 = k.charAt(0);
+    if(c0 === "#"){
+      const n = k.slice(1), i = n.indexOf(":");
+      if(i >= 0) return {kind:"switch", name:n.slice(0,i), ch:n.slice(i+1)};
+      return {kind:"switch", name:n};
+    }
+    if(c0 === "@") return {kind:"macro", id:k.slice(1)};
+    const i = k.indexOf(":");
+    if(i < 0) return {kind:"unknown"};
+    const ch = k.slice(0,i), id = k.slice(i+1);
+    return ch === "M" ? {kind:"master", id} : {kind:"channel", ch, id};
+  }
+  function takeVersion(patch){
+    if(!patch || !Array.isArray(patch.perfTake)) return 0;
+    return patch.perfV === 2 ? 2 : 1;
+  }
+  /* tidy a take from a file: drop anything that is not a keyframe, sort by time */
+  function takeNormalize(take){
+    if(!Array.isArray(take)) return [];
+    const out = [];
+    for(const f of take){
+      if(!f || typeof f !== "object" || !isFinite(+f.t)) continue;
+      const k = {t: Math.max(0, +f.t), v: (f.v && typeof f.v === "object") ? f.v : {}};
+      if(f.src && typeof f.src === "object") k.src = f.src;
+      if(Array.isArray(f.reset) && f.reset.length) k.reset = f.reset.filter(c=>CHANNELS.indexOf(c) >= 0);
+      out.push(k);
+    }
+    out.sort((a,b)=>a.t - b.t);
+    return out;
+  }
+  function takeLength(take, len){
+    let t = num(len, 0);
+    for(const f of take || []) if(f.t > t) t = f.t;
+    return t;
+  }
+  /* Everything in a take at time t, without replaying it frame by frame: the
+     value of every key, the source on each channel and when it arrived, and
+     when each channel was last reset. An index keeps full checkpoints so a
+     long take samples in a few steps. */
+  function takeIndex(take, every){
+    take = take || [];
+    every = every || 64;
+    const marks = [];
+    let state = {v:{}, src:{}, srcAt:{}, resetAt:{}};
+    for(let i=0;i<take.length;i++){
+      if(i % every === 0) marks.push({i, t: take[i].t, state: cloneState(state)});
+      applyFrame(state, take[i]);
+    }
+    return {take, marks, every};
+  }
+  function cloneState(s){
+    return {v:Object.assign({}, s.v), src:Object.assign({}, s.src), srcAt:Object.assign({}, s.srcAt), resetAt:Object.assign({}, s.resetAt)};
+  }
+  function applyFrame(s, f){
+    for(const k in f.v) s.v[k] = f.v[k];
+    if(f.src) for(const ch in f.src){ s.src[ch] = f.src[ch]; s.srcAt[ch] = f.t; }
+    if(f.reset) for(const ch of f.reset) s.resetAt[ch] = f.t;
+  }
+  /* the state at t, including keyframes at exactly t */
+  function takeSample(index, t){
+    const take = index.take, marks = index.marks;
+    let lo = 0, hi = marks.length - 1, m = -1;
+    while(lo <= hi){
+      const mid = (lo+hi) >> 1;
+      if(marks[mid].t <= t){ m = mid; lo = mid+1; } else hi = mid-1;
+    }
+    /* several checkpoints can share a time; step back to the first of them */
+    while(m > 0 && marks[m-1].t === marks[m].t && marks[m].t > t) m--;
+    const s = m >= 0 ? cloneState(marks[m].state) : {v:{}, src:{}, srcAt:{}, resetAt:{}};
+    for(let i = m >= 0 ? marks[m].i : 0; i < take.length && take[i].t <= t + 1e-9; i++) applyFrame(s, take[i]);
+    return s;
+  }
+  /* the first index with t > time */
+  function takeCursor(take, time){
+    let lo = 0, hi = take.length;
+    while(lo < hi){ const m = (lo+hi) >> 1; if(take[m].t <= time + 1e-9) lo = m+1; else hi = m; }
+    return lo;
+  }
+  /* the keys a take moves, and how often */
+  function takeKeys(take){
+    const n = {};
+    for(const f of take || []) for(const k in f.v) n[k] = (n[k] || 0) + 1;
+    return n;
+  }
+  /* changed keys between two flat states */
+  function takeDiff(prev, now){
+    const d = {};
+    let n = 0;
+    for(const k in now){
+      const a = prev[k], b = now[k];
+      if(a !== b && !(typeof a === "number" && typeof b === "number" && Math.abs(a-b) < 1e-12)){ d[k] = b; n++; }
+    }
+    return n ? d : null;
+  }
+  /* one key's movement as [[t, v], ...] */
+  function takeLane(take, key){
+    const out = [];
+    for(const f of take || []) if(key in f.v) out.push([f.t, f.v[key]]);
+    return out;
+  }
+  /* rebuild a take with one key's movement replaced; frames left empty go */
+  function takeSetLane(take, key, lane){
+    const map = new Map();
+    const out = [];
+    for(const f of take){
+      const g = {t:f.t, v:Object.assign({}, f.v)};
+      if(f.src) g.src = f.src;
+      if(f.reset) g.reset = f.reset;
+      delete g.v[key];
+      out.push(g); map.set(f.t, g);
+    }
+    for(const [t, v] of lane){
+      let g = map.get(t);
+      if(!g){ g = {t, v:{}}; out.push(g); map.set(t, g); }
+      g.v[key] = v;
+    }
+    out.sort((a,b)=>a.t - b.t);
+    /* the opening keyframe always carries every key, so a take restarts clean */
+    return out.filter((f, i)=> i === 0 || Object.keys(f.v).length || f.src || f.reset);
+  }
+  /* CLEAR: the key holds one value for the whole take */
+  function takeClearKey(take, key, value){
+    if(!take.length) return take;
+    const v = value !== undefined ? value : (take[0].v[key] !== undefined ? take[0].v[key] : undefined);
+    return takeSetLane(take, key, v === undefined ? [] : [[take[0].t, v]]);
+  }
+  /* RESTORE: put one key's movement back from another take (the original) */
+  function takeRestoreKey(take, orig, key){ return takeSetLane(take, key, takeLane(orig, key)); }
+  /* OVERDUB: between t0 and t1 the recorded points replace the key's movement;
+     after t1 the take carries on from where its own movement had got to */
+  function takeOverdub(take, key, points, t0, t1){
+    const lane = takeLane(take, key);
+    const before = lane.filter(p=>p[0] < t0);
+    const after = lane.filter(p=>p[0] > t1);
+    let resume = null;
+    for(const p of lane) if(p[0] <= t1) resume = p[1];
+    const mid = points.filter(p=>p[0] >= t0 && p[0] <= t1);
+    const next = before.concat(mid);
+    if(resume !== null && (!after.length || after[0][0] > t1 + 1e-6)) next.push([t1 + 1e-4, resume]);
+    return takeSetLane(take, key, next.concat(after));
+  }
+  /* keep only the part of a take between a and b, moved to start at zero */
+  function takeSlice(take, a, b){
+    const idx = takeIndex(take);
+    const s = takeSample(idx, a);
+    const f0 = {t:0, v:Object.assign({}, s.v)};
+    if(Object.keys(s.src).length) f0.src = Object.assign({}, s.src);
+    const out = [f0];
+    for(const f of take) if(f.t > a && f.t <= b){
+      const g = {t: Math.round((f.t - a)*1e4)/1e4, v:Object.assign({}, f.v)};
+      if(f.src) g.src = f.src;
+      if(f.reset) g.reset = f.reset;
+      out.push(g);
+    }
+    return out;
+  }
+
+  /* ---- sources ----
+     A source spec describes what a channel is looking at, in terms another
+     program can produce and BENDR can load:
+       {kind:"pattern", pattern}             {kind:"synth", gen:{shape,wave,col}}
+       {kind:"text", text:{...}}             {kind:"glsl", code, f0, f2}
+       {kind:"feed", feed}                   {kind:"file", media, in, speed, still, loop}
+       {kind:"none"}
+     clock (optional) starts the source's own clock there. */
+  const SOURCE_KINDS = ["pattern","synth","text","glsl","feed","file","none"];
+  function sourceNormalize(s){
+    if(!s || typeof s !== "object" || SOURCE_KINDS.indexOf(s.kind) < 0) return null;
+    const o = {kind: s.kind};
+    if(s.kind === "pattern") o.pattern = String(s.pattern || "bars");
+    if(s.kind === "synth"){ const g = s.gen || {}; o.gen = {shape: g.shape|0, wave: g.wave|0, col: (g.col === undefined ? 1 : g.col|0)}; }
+    if(s.kind === "text") o.text = Object.assign({}, s.text || {});
+    if(s.kind === "glsl"){ o.code = String(s.code || ""); o.f0 = s.f0 || "none"; o.f2 = s.f2 || "none"; }
+    if(s.kind === "feed") o.feed = String(s.feed || "PGM");
+    if(s.kind === "file"){
+      o.media = String(s.media || "");
+      o.in = num(s.in, 0); o.speed = num(s.speed, 1);
+      if(s.still) o.still = true;
+      if(s.animated) o.animated = true;
+      if(s.loop === false) o.loop = false;
+    }
+    if(isFinite(+s.clock)) o.clock = +s.clock;
+    return o;
+  }
+  /* a key for "the same source", so a table holds each one once */
+  function sourceKey(s){ return JSON.stringify(sourceNormalize(s)); }
+
+  /* ================================================================
+     MEDIA
+     Footage and stills are referred to, never embedded: {id, name, hash,
+     mime, bytes, kind}. The hash is the content's identity: SHA-256 of the
+     whole file up to 64 MB, and above that SHA-256 of the size and three
+     2 MB slices (start, middle, end), prefixed "s". A file that has been seen
+     once in a session is found again by its hash, whatever it is called.
+     ================================================================ */
+  const HASH_FULL_LIMIT = 64*1024*1024;
+  const HASH_SLICE = 2*1024*1024;
+  function hexOf(buf){
+    const b = new Uint8Array(buf);
+    let s = "";
+    for(let i=0;i<b.length;i++) s += b[i].toString(16).padStart(2,"0");
+    return s;
+  }
+  /* works on a Blob (or File) wherever crypto.subtle exists */
+  async function contentHash(blob){
+    const subtle = (typeof crypto !== "undefined" && crypto.subtle) ? crypto.subtle : null;
+    if(!subtle) throw new Error("content hashing needs crypto.subtle");
+    if(blob.size <= HASH_FULL_LIMIT) return {hash: hexOf(await subtle.digest("SHA-256", await blob.arrayBuffer())), mode:"full"};
+    const enc = new TextEncoder().encode("cutr-sampled:" + blob.size + ":");
+    const parts = [enc];
+    for(const at of [0, Math.floor(blob.size/2 - HASH_SLICE/2), blob.size - HASH_SLICE]) parts.push(new Uint8Array(await blob.slice(at, at + HASH_SLICE).arrayBuffer()));
+    let n = 0; for(const p of parts) n += p.length;
+    const all = new Uint8Array(n); let o = 0;
+    for(const p of parts){ all.set(p, o); o += p.length; }
+    return {hash: "s" + hexOf(await subtle.digest("SHA-256", all)), mode:"sampled"};
+  }
+  function mediaKindOf(name, mime){
+    if(/^image\//.test(mime || "") || /\.(jpe?g|png|gif|webp|bmp|avif|apng|svg)$/i.test(name || "")) return "image";
+    if(/^audio\//.test(mime || "") || /\.(wav|mp3|ogg|flac|m4a|aac|aiff?)$/i.test(name || "")) return "audio";
+    if(/^video\//.test(mime || "") || /\.(mp4|mov|webm|m4v|mkv)$/i.test(name || "")) return "video";
+    return "other";
+  }
+  function mediaRefNormalize(m){
+    if(!m || typeof m !== "object") return null;
+    const o = {id: String(m.id || m.hash || ""), name: String(m.name || "media"), hash: String(m.hash || "")};
+    if(!o.id) return null;
+    o.mime = String(m.mime || "");
+    o.bytes = num(m.bytes, 0);
+    o.kind = ["video","image","audio","other"].indexOf(m.kind) >= 0 ? m.kind : mediaKindOf(o.name, o.mime);
+    if(m.animated) o.animated = true;
+    return o;
+  }
+
+  /* ================================================================
+     PATCHES
+     ================================================================ */
+  /* Is this object a BENDR patch? Same test BENDR's LOAD has always used. */
+  function isPatch(o){ return !!o && typeof o === "object" && (o.app === "bendr" || !!o.chan || !!o.bases); }
+  /* What a patch asks for that is not in it: the media its sources name. */
+  function patchMedia(p){
+    const refs = (Array.isArray(p && p.media) ? p.media : []).map(mediaRefNormalize).filter(Boolean);
+    const used = new Set();
+    for(const s of (p && p.perfSources) || []) if(s && s.kind === "file" && s.media) used.add(s.media);
+    if(p && p.srcFile) for(const ch in p.srcFile){ const s = p.srcFile[ch]; if(s && s.media) used.add(s.media); }
+    if(p && p.perfAudio && p.perfAudio.media) used.add(p.perfAudio.media);
+    return {refs, used: Array.from(used)};
+  }
+  /* A summary another program can show before loading a patch. */
+  function describePatch(p){
+    const take = takeNormalize(p && p.perfTake);
+    const keys = takeKeys(take);
+    const m = patchMedia(p);
+    return {
+      app: p && p.app, v: p && p.v, perfV: takeVersion(p),
+      frames: take.length, seconds: takeLength(take, p && p.perfLen), keys: Object.keys(keys).length,
+      sources: ((p && p.perfSources) || []).length, marks: ((p && p.perfMarks) || []).length,
+      media: m.refs.length, audio: !!(p && p.perfAudio),
+      grade: !!(p && p.master && Object.keys(p.master).some(k=>k.indexOf("grade") === 0)) || !!(p && p.gradePalette && p.gradePalette.length),
+      guard: !!(p && p.frameGuard && p.frameGuard.mode && p.frameGuard.mode !== "free"),
+      ext: p && p.ext ? Object.keys(p.ext) : []
+    };
+  }
+
+  return {
+    FORMAT, CHANNELS, clone,
+    /* grade */
+    GRADE_NEUTRAL, GRADE_CORRECT, GRADE_DAMAGE, PAL_METHODS, DITHER_KINDS, SWAP_ORDERS, ISO_CHANNELS,
+    DEFAULT_RESTRICT, hexToRgb, rgbToHex, oklabToRgb, spotRgb, sortedPalette, paletteString, paletteFrom,
+    gradeUniforms, gradeIsNeutral,
+    /* frame guard */
+    GUARD_MODES, GUARD_EDGES, GUARD_EDGE_MODE, GUARD_FEATURES, GUARD_BY_ID,
+    guardDefault, guardNormalize, guardAllowed, guardEdgeMode, covers, overscan, clampCover,
+    guardChannel, guardMaster, guardString, guardParse,
+    /* takes */
+    BENDS, SWITCHES, parseKey, takeVersion, takeNormalize, takeLength, takeIndex, takeSample, takeCursor,
+    takeKeys, takeDiff, takeLane, takeSetLane, takeClearKey, takeRestoreKey, takeOverdub, takeSlice,
+    SOURCE_KINDS, sourceNormalize, sourceKey,
+    /* media */
+    HASH_FULL_LIMIT, HASH_SLICE, contentHash, mediaKindOf, mediaRefNormalize,
+    /* patches */
+    isPatch, patchMedia, describePatch
+  };
+})();
 /* ---------------- shaders ---------------- */
 const VS = "#version 300 es\n" +
 "void main(){ vec2 p = vec2(float((gl_VertexID<<1)&2), float(gl_VertexID&2));" +
@@ -3897,7 +4577,9 @@ const FS_TILE = COMMON +
 /* The build version, in exactly one place. It used to be typed into two spots
    in the markup, which is a guarantee that one day it will say the wrong
    thing on a build that shipped. build.py reads this and prints it. */
-const BENDR_VERSION = "v38.8";
+const BENDR_VERSION = "v39.0";
+/* the shared formats and maths (p19), by a short name */
+const BI = BENDR_INTERCHANGE;
 
 /* ---------------- parameter registry ---------------- */
 /* The panel is laid out in four zones. MIX sits under the channel buttons and
@@ -3934,6 +4616,10 @@ const SECTIONS = [
   {id:"codec",    name:"CODEC MOSH",        cls:"mag",  zone:"outdock"},
   {id:"crt",      name:"CRT DISPLAY",       cls:"cyan", zone:"outdock"},
   {id:"overlay",  name:"OUTPUT OVERLAY",    cls:"cyan", zone:"outdock"},
+  /* the last two things that happen to the picture: a colour grade over the
+     finished frame, and a guard on the frame's outer boundary */
+  {id:"grade",    name:"GRADE",             cls:"mag",  zone:"outdock"},
+  {id:"guard",    name:"FRAME GUARD",       cls:"cyan", zone:"outdock"},
 
   /* morph lives on the PERFORM tab with the snapshots and the recorder,
      because it is the same job: recalling states while it runs */
@@ -4415,6 +5101,40 @@ const PDEF = [
   ["osdShow","DECK DISPLAY","overlay",0,1,0],
   ["osdSize","DISPLAY SIZE","overlay",0.4,2,1],
   ["osdGlow","DISPLAY GLOW","overlay",0,1,0.5],
+  /* GRADE: a colour grade over the finished frame. Every default is neutral,
+     and a neutral grade draws nothing at all. The integer-valued rows are
+     choices (an order, a channel, a method, a pattern) that can still be
+     modulated, recorded and learned like any other control. */
+  ["gradeMix","AMOUNT","grade",0,1,1],
+  ["gradeExposure","EXPOSURE","grade",-4,4,0],
+  ["gradeBlack","BLACK LEVEL","grade",-0.5,0.5,0],
+  ["gradeWhite","WHITE LEVEL","grade",0.25,2,1],
+  ["gradeContrast","CONTRAST","grade",0,3,1],
+  ["gradeBright","BRIGHTNESS","grade",-1,1,0],
+  ["gradeGamma","GAMMA","grade",0.2,4,1],
+  ["gradeSat","SATURATION","grade",0,2.5,1],
+  ["gradeVib","VIBRANCE","grade",-1,2,0],
+  ["gradeHue","HUE ROTATE","grade",-0.5,0.5,0],
+  ["gradeCycle","HUE CYCLE","grade",-2,2,0],
+  ["gradeR","RED GAIN","grade",0,3,1],
+  ["gradeG","GREEN GAIN","grade",0,3,1],
+  ["gradeB","BLUE GAIN","grade",0,3,1],
+  ["gradeWarmth","WARMTH","grade",-1,1,0],
+  ["gradeTint","TINT","grade",-1,1,0],
+  ["gradeSwap","CHANNEL SWAP","grade",0,1,0],
+  ["gradeSwapOrder","SWAP ORDER","grade",0,5,1],
+  ["gradeIso","CHANNEL ISOLATE","grade",0,1,0],
+  ["gradeIsoCh","ISOLATE CHANNEL","grade",0,2,0],
+  ["gradeFalse","FALSE COLOUR","grade",0,1,0],
+  ["gradeThresh","THRESHOLD","grade",0,1,0],
+  ["gradeSpot","SPOT HUE","grade",0,1,0],
+  ["gradeGradMap","GRADIENT MAP","grade",0,1,0],
+  ["gradePal","PALETTE","grade",0,1,0],
+  ["gradePalMethod","PALETTE METHOD","grade",1,5,1],
+  ["gradePalSmooth","MAP SMOOTH","grade",0,1,1],
+  ["gradeRestrict","RESTRICT","grade",0,1,0],
+  ["gradeDither","DITHER","grade",0,1,0],
+  ["gradeDitherKind","DITHER PATTERN","grade",0,3,1],
 ];
 
 /* ---------------- per-parameter help ----------------
@@ -4823,6 +5543,36 @@ const PHELP = {
   stuckPix:"Dead and stuck pixels. They never move, which is what makes them read as a fault in the panel rather than noise in the signal.",
   osdShow:"The deck\u2019s own on-screen display, burnt in over everything: the transport symbol, a running tape counter and an optional date stamp, in the dot-matrix yellow every camcorder used. Mode and date format are the buttons at the top of this section.",
   osdSize:"How large the display is drawn, relative to the frame.",
+  gradeMix:"How much of the grade lands on the picture. Every grading control moves towards its neutral value as this comes down, so it is a wet/dry for the whole section and a good thing to put on a fader.",
+  gradeExposure:"Light in stops, before anything else in the grade: +1 doubles it, -1 halves it.",
+  gradeBlack:"Where black sits. Up crushes the shadows into black; down lifts them to grey.",
+  gradeWhite:"Where white sits. Lower blows the highlights out sooner.",
+  gradeContrast:"The spread of tones round mid grey.",
+  gradeBright:"Lifts or lowers every tone by the same amount.",
+  gradeGamma:"The mid tones: above 1 opens the shadows, below 1 sinks them.",
+  gradeSat:"Colourfulness of the finished picture. 0 is monochrome, 1 unchanged, 2.5 far beyond.",
+  gradeVib:"Saturation that favours the dull colours and spares the ones already vivid.",
+  gradeHue:"Turns every hue round the colour wheel, in turns: 0.5 is the opposite colour.",
+  gradeCycle:"Keeps the hue turning with the tempo: turns per eight bars at the current BPM. Negative turns the other way.",
+  gradeR:"Red gain on the finished picture.",
+  gradeG:"Green gain on the finished picture.",
+  gradeB:"Blue gain on the finished picture.",
+  gradeWarmth:"Towards orange (plus) or blue (minus), as a pair of gains.",
+  gradeTint:"Towards magenta (plus) or green (minus).",
+  gradeSwap:"Red, green and blue trade places, in the order SWAP ORDER sets. Partway is a mix of the two.",
+  gradeSwapOrder:"Which order the channels are swapped into: 1 RBG, 2 GRB, 3 GBR, 4 BRG, 5 BGR. 0 is RGB, no swap at all.",
+  gradeIso:"Keeps one channel only, as that colour.",
+  gradeIsoCh:"Which channel ISOLATE keeps: 0 red, 1 green, 2 blue.",
+  gradeFalse:"A thermal camera's heat ramp, from brightness.",
+  gradeThresh:"Hard black and the spot colour, split at mid grey (dithered if DITHER is up).",
+  gradeSpot:"The spot colour for THRESHOLD and a duotone GRADIENT MAP: a strong colour at this hue.",
+  gradeGradMap:"Brightness mapped onto the palette, darkest colour to lightest. With no palette it is a duotone from black to the spot colour.",
+  gradePal:"How strongly the palette is applied, by PALETTE METHOD. The palette itself is the row of colours above.",
+  gradePalMethod:"1 GUIDE pulls colours towards the nearest palette colour and keeps brightness; 2 MAP maps brightness along the palette; 3 RESTRICT snaps every pixel to a palette colour; 4 DITHER does the same with ordered dithering; 5 TINT lays the palette's average over the picture.",
+  gradePalSmooth:"For MAP: 0 steps between the palette colours, 1 is a smooth gradient.",
+  gradeRestrict:"Snaps every pixel to the nearest palette colour (an eight-colour home computer palette when the palette is empty).",
+  gradeDither:"Ordered dithering: between palette colours when restricting, between tone levels otherwise.",
+  gradeDitherKind:"The dither pattern: 0 Bayer 2x2, 1 Bayer 4x4, 2 Bayer 8x8, 3 noise.",
   osdGlow:"How much the display blooms. Real burnt-in characters were bright enough to flare slightly against a dark picture.",
 };
 /* the bus 2 and master mixer controls reuse bus 1's descriptions */
@@ -4862,6 +5612,8 @@ const SECHELP = {
   codec:"An actual encoder and decoder, wired back to back with the bitstream broken in between. Keyframes are removed, differences are held, dropped and re-ordered, and the decoder is left to make what it can of it. Everything else in the instrument is a model of a failure; this one is the failure.",
   glsl:"A fragment shader as the channel's picture, written to the mainImage convention almost every published shader uses. The rest of the rig sits downstream of it, and iChannel0 can be another channel or the finished programme, so it is equally a processing stage. iChannel1 is always the shader's own previous frame.",
   crt:"The master display stage, shared by everything. Not a filter but a model of a screen: mask geometry, beam profile, persistence, and the output transform.",
+  grade:"A colour grade over the finished picture, after the display and everything that feeds the picture back, so a grade never compounds through a loop. Correction, then the creative colour processes: channel swap and isolation, false colour, threshold, gradient maps, palettes and dithering. At its defaults it does nothing and costs nothing.",
+  guard:"Keeps the picture filling the frame while everything inside it carries on. PROTECTED switches off the effects that pull the picture off its edges (perspective, curvature, zoom-out) and covers movements with the EDGE FILL; STRICT also takes off the vignette, bezel, glass and display furniture. FREE, the default, changes nothing. It works on the values after modulation, bends and morph, so nothing can bring the edges back.",
   overlay:"Everything between the picture and the eye: the lens, the glass in front of the screen, the panel itself, and the deck's own burnt-in display. Not effects on the signal, but artefacts of whatever it is being watched through.",
   dct:"A block transform, run in real time rather than round-tripped through a file. Eight-point DCT along one axis, quantise, invert, then the same down the other - separable rather than a true 2D quantisation, but every artefact it makes is a real one.",
   tdisp:"Per-pixel temporal addressing: a ring of twelve whole frames the shader can read per pixel, so each pixel can be looking at a different moment.",
@@ -4873,7 +5625,7 @@ const SECHELP = {
 };
 
 /* Master sections are single-instance; everything else exists once per channel. */
-const MASTER_SECS = new Set(["mixer","mixer2","mixerM","layers","field","codec","crt","overlay","morph"]);
+const MASTER_SECS = new Set(["mixer","mixer2","mixerM","layers","field","codec","crt","overlay","grade","guard","morph"]);
 const CHANNELS = ["A","B","C","D"];
 const BUSPAIR = {A:"B", B:"A", C:"D", D:"C"};   // each channel's partner on its mixer bus
 /* COPY / SWAP are free routing: any channel to any other. The bus partner is
@@ -5963,6 +6715,8 @@ function applyParams(dt){
       else chanCur[ch][id] = Math.min(p.max, Math.max(p.min, chanCur[ch][id]));
     }
   }
+  /* FRAME GUARD last of all, on the values everything else has written */
+  if(!secBypass.guard) guardApplyParams();
 }
 
 /* ---------------- audio ---------------- */
@@ -6898,7 +7652,7 @@ const STRIP_PARAMS = new Set(["abMix","cdMix","busMix"]);
    and PRESET MORPH is a tool that moves other controls rather than a thing in
    the signal path. */
 const BYPASS_SECS = new Set(["mixer","mixer2","mixerM","layers","frame","time","feedback",
-                             "keyer","field","codec","crt","overlay"]);
+                             "keyer","field","codec","crt","overlay","grade","guard"]);
 /* For most sections the default IS the neutral, because an effect defaults to
    an amount of zero and everything else in it is only a shape. The display is
    the exception: it ships with a tube already on, so its defaults are a look
@@ -7924,6 +8678,7 @@ function openModMenu(ev, p){
     };
     m.appendChild(b);
   }
+  takeMenuItems(m, p);
   document.body.appendChild(m);
   /* measure it rather than assuming: the menu grows with however many
      modulators and taps exist, and it must not open off the bottom */
@@ -8248,6 +9003,8 @@ function resetSection(id){
   if(id==="mixer"){ mixMode=0; wipeInv=false; const sm=document.getElementById("selMixMode"); if(sm) sm.value=0; }
   if(id==="frame"){ edgeMode=0; }
   if(id==="keyer"){ keyChroma=false; showKeyMatte=false; }
+  if(id==="grade"){ gradePalette = []; gradeHuePhase = 0; refreshGradeUI(); }
+  if(id==="guard"){ frameGuard = BI.guardDefault("free"); for(const c of CHANNELS) delete frameGuardCh[c]; bumpParams(); refreshGuardUI(); }
   refreshUI(); refreshToggles();
 }
 
@@ -8407,6 +9164,54 @@ function buildPerformDock(){
   cb.onclick = ()=>{ perfClear(); toast("Take cleared"); };
   rowB.appendChild(rb); rowB.appendChild(pb); rowB.appendChild(lb); rowB.appendChild(cb);
   colB.appendChild(rowB);
+  /* editing a take without erasing it */
+  const rowE = document.createElement("div"); rowE.className = "trow"; rowE.style.minWidth = "300px";
+  const db = document.createElement("button"); db.id = "perfDubBtn"; db.textContent = "OVERDUB";
+  attachTip(db, "OVERDUB",
+    "While a take plays, any control you touch is taken over: playback stops moving it and leaves everything else running. With OVERDUB on, what you do with it is written into the take when you let go of it with RELEASE, over the stretch you held it, and the take carries on from there exactly as it was.",
+    "With OVERDUB off, taking over is a rehearsal: RELEASE hands the control back and the take is unchanged.");
+  db.onclick = ()=>{ perfRec.dub = !perfRec.dub; refreshPerfUI(); };
+  const hb = document.createElement("button"); hb.id = "perfRelBtn"; hb.textContent = "RELEASE";
+  attachTip(hb, "RELEASE", "Hands every control you have taken over back to the take. Right-click a single control to release just that one.");
+  hb.onclick = ()=>perfReleaseAll(false);
+  const ib = document.createElement("button"); ib.textContent = "IN";
+  attachTip(ib, "LOOP IN", "Marks the start of a passage at the playhead. With LOOP on, playback goes round just the passage between IN and OUT.");
+  ib.onclick = perfSetIn;
+  const ob = document.createElement("button"); ob.textContent = "OUT";
+  attachTip(ob, "LOOP OUT", "Marks the end of the passage at the playhead.");
+  ob.onclick = perfSetOut;
+  const xb = document.createElement("button"); xb.textContent = "\u2715";
+  attachTip(xb, "WHOLE TAKE", "Forgets the passage: LOOP goes round the whole take again.");
+  xb.onclick = perfClearRange;
+  rowE.appendChild(db); rowE.appendChild(hb); rowE.appendChild(ib); rowE.appendChild(ob); rowE.appendChild(xb);
+  colB.appendChild(rowE);
+  const sc = document.createElement("input"); sc.type = "range"; sc.id = "perfScrub";
+  sc.min = 0; sc.max = 1; sc.step = 1/PERF_HZ; sc.value = 0; sc.style.width = "300px";
+  attachTip(sc, "TAKE POSITION", "Where the take is. Drag to move through it: every control, and the source on every channel, jumps to where the take had them.",
+    "A feedback loop's memory starts again at a jump, because what it held came from frames that were not drawn.");
+  sc.addEventListener("input", ()=>{ if(perfRec.data.length) perfSeek(parseFloat(sc.value)); });
+  colB.appendChild(sc);
+  const mk = document.createElement("select"); mk.id = "perfMarks"; mk.style.maxWidth = "300px";
+  attachTip(mk, "MARKS", "Named places in the take (a take from another app marks its shots here). Pick one to jump to it.",
+    "LOOP MARK sets the passage to the marked stretch the playhead is in.");
+  mk.onchange = ()=>{
+    const i = parseInt(mk.value);
+    if(!isNaN(i) && perfRec.marks[i]){
+      const a = perfRec.marks[i].t, b = perfRec.marks[i+1] ? perfRec.marks[i+1].t : perfRec.len;
+      perfSeek(a);
+    }
+    mk.value = "";
+  };
+  const lm = document.createElement("button"); lm.textContent = "LOOP MARK";
+  attachTip(lm, "LOOP MARK", "Sets the loop passage to the marked stretch the playhead is in, and turns LOOP on.");
+  lm.onclick = ()=>{
+    const ms = perfRec.marks; if(!ms.length) return;
+    let i = 0; for(let j=0;j<ms.length;j++) if(ms[j].t <= perfRec.t + 1e-6) i = j;
+    perfRec.range = [ms[i].t, ms[i+1] ? ms[i+1].t : perfRec.len]; perfRec.loop = true; perfChanged(); refreshPerfUI();
+  };
+  const rowM = document.createElement("div"); rowM.className = "trow";
+  rowM.appendChild(mk); rowM.appendChild(lm);
+  colB.appendChild(rowM);
   const stt = document.createElement("div");
   stt.id = "perfState";
   stt.style.cssText = "color:var(--cyan); font-size:11px; letter-spacing:2px; padding:5px 0 0;";
@@ -8419,6 +9224,7 @@ function buildPerformDock(){
 
   host.appendChild(colA); host.appendChild(colG); host.appendChild(colB); host.appendChild(note);
   refreshSnapUI(); refreshPerfUI();
+  if(typeof buildMediaUI === "function" && typeof mediaBin !== "undefined"){ buildMediaUI(); refreshMarksUI(); }
 }
 
 /* anything that reads better underneath the section's own controls */
@@ -8493,6 +9299,8 @@ function sectionExtrasAfter(id, d){
   }
 }
 function sectionExtras(id, d){
+  if(id==="grade"){ gradeExtras(d); return; }
+  if(id==="guard"){ guardExtras(d); return; }
   if(id==="layers"){
     /* ---- the crosspoint ----
        Four channels down the side, four layers across, and a cell where they
@@ -9596,6 +10404,32 @@ function onMidi(e){
     if(r){ r.slider.value = v; setReadout(r.val, fmt(p,v)); }
   }
 }
+
+/* The take's own entries on a control's menu: hand it back, hold it still for
+   the whole take, or put back the movement it was first recorded with. Only
+   shown when there is a take and it has something to say about this control. */
+function takeMenuItems(m, p){
+  if(!perfRec.data.length) return;
+  const keys = perfKeysFor(p);
+  const held = keys.filter(k=>perfRec.held.has(k));
+  const moves = keys.filter(k=>perfTakeMoves(k));
+  const orig = perfRec.orig ? keys.filter(k=>BI.takeLane(perfRec.orig, k).length > 1 || moves.indexOf(k) >= 0) : [];
+  if(!held.length && !moves.length && !orig.length) return;
+  const sep = document.createElement("div"); sep.className = "mmsep"; sep.textContent = "TAKE";
+  m.appendChild(sep);
+  const item = (label, tip, fn)=>{
+    const b = document.createElement("div"); b.className = "mmrow";
+    b.textContent = label; attachTip(b, label, tip);
+    b.onclick = e=>{ e.stopPropagation(); fn(); closeModMenu(); };
+    m.appendChild(b);
+  };
+  if(held.length) item("RELEASE TO TAKE", "Hands this control back to the take"+(perfRec.dub ? ", writing in what you did with it while you held it." : "."),
+    ()=>{ for(const k of held) perfRelease(k); });
+  if(moves.length) item("CLEAR ITS MOVEMENT", "The take stops moving this control: it holds where it is now for the whole take. Everything else in the take is untouched, and RESTORE puts the movement back.",
+    ()=>{ for(const k of moves) perfClearKey(k); toast("Cleared "+p.name+" from the take"); });
+  if(orig.length) item("RESTORE ORIGINAL MOVEMENT", "Puts back this control's movement as the take was first recorded or imported, undoing any overdub or clear on it.",
+    ()=>{ for(const k of orig) perfRestoreKey(k); toast("Restored "+p.name+"'s original movement"); });
+}
 /* ---------------- presets ---------------- */
 const PRESETS = [
 ["CLEAN FEED", {chromaBleed:0.06,rainbow:0,dotCrawl:0,ringing:0.05,signalNoise:0,chromaNoise:0,hWobble:0,jitter:0,humBar:0,headSwitch:0,tapeWow:0,genLoss:0,glow:0.05,scanlines:0.1,aperture:0.05,curvature:0.15,vignette:0.2}, []],
@@ -9903,7 +10737,10 @@ document.getElementById("btnPresetSave").onclick = ()=>{
   const name = (prompt("Name this preset", suggested) || "").trim();
   if(!name) return;
   const existing = userPresets.findIndex(p=>p.name.toLowerCase() === name.toLowerCase());
-  const entry = {name, state: trimState(captureState())};
+  const cs = captureState();
+  /* a preset is a look: it neither carries a take nor swaps anybody's footage */
+  delete cs._take; delete cs.srcFile;
+  const entry = {name, state: trimState(cs)};
   if(existing >= 0) userPresets[existing] = entry; else userPresets.push(entry);
   saveUserPresets(); rebuildPresetList();
   selPreset.value = "u"+(existing >= 0 ? existing : userPresets.length-1);
@@ -9968,7 +10805,9 @@ function rollValue(p){
 function rollChannel(ch){
   const bases = {};
   for(const p of PLIST){
-    let v = (p.sec==="crt" || p.sec==="mixer" || p.sec==="morph" || p.sec==="overlay")
+    /* GRADE and FRAME GUARD sit out a full reroll: a grade is a decision
+       about the finished picture, and it has its own dice on its header */
+    let v = (p.sec==="crt" || p.sec==="mixer" || p.sec==="morph" || p.sec==="overlay" || p.sec==="grade" || p.sec==="guard")
       ? getBase(p.id) : rollValue(p);
     /* KEEP SOURCE: hold the pattern synth and the framing where they are, so
        what the channel is looking at survives the roll */
@@ -10038,6 +10877,11 @@ function randomizeAll(){
    ignored here, and so is the crt/mixer/morph/overlay pass-through rollChannel
    gives a full reroll. */
 function randomizeSection(id){
+  if(id === "grade"){
+    pushHistory(); rollGrade();
+    if(typeof cancelGlide === "function") cancelGlide();
+    refreshUI(); toast("Randomized GRADE"); return;
+  }
   const secParams = PLIST.filter(p=>p.sec===id);
   if(!secParams.length) return;
   pushHistory();
@@ -10133,7 +10977,74 @@ function captureState(){
   /* the shape of the frame is part of the piece, not a machine setting: a patch
      built for a phone screen is not the same patch at 16:9 */
   st.procAR = procAR; st.procRes = procRes;
+  /* the grade's palette and the frame guard are switches, not parameters */
+  Object.assign(st, gradeGuardState());
+  /* A clip or a still on a channel, by the hash of its content. The file
+     itself cannot travel in a patch, but the reference can, so the patch
+     finds the footage again when it is in this session's media bin and lists
+     it as missing (by name and size) when it is not. */
+  const sf = {};
+  for(const ch of CHANNELS) if(SRC[ch].mode === "file" && (SRC[ch].mediaId || SRC[ch].name)) sf[ch] = currentSourceSpec(ch);
+  if(Object.keys(sf).length) st.srcFile = sf;
+  /* the take rides along by reference, so an edit to it can be undone; a
+     saved patch carries it properly (serializePatch) */
+  st._take = {data:perfRec.data, len:perfRec.len, sources:perfRec.sources, marks:perfRec.marks,
+              range:perfRec.range, orig:perfRec.orig, audio:perfRec.audio};
   return st;
+}
+/* ---- the patch, as a file ----
+   The one way a patch is written down. SAVE, the autosave and BENDR_API all
+   come through here, so nothing can be in one and missing from another: that
+   is how SAVE came to drop the MIDI map, the audio taps, the stems and the
+   processing resolution while the autosave kept them. Everything captureState
+   holds, plus what only belongs in a file: the snapshot bank, the take and
+   its tables, the media the patch refers to, and anything another app stored
+   in it (ext), which BENDR carries without reading. */
+let patchExt = null;
+function serializePatch(opts){
+  opts = opts || {};
+  const st = captureState();
+  delete st._take;
+  const out = Object.assign({app:"bendr", v:5, bendr:BENDR_VERSION}, st);
+  out.snapSlots = snapSlots.map(x=>x ? JSON.parse(JSON.stringify(x)) : null);
+  out.snapGlide = snapGlide;
+  if(opts.take !== false && perfRec.data.length){
+    out.perfTake = perfRec.data; out.perfLen = perfRec.len;
+    out.perfV = 2;
+    if(perfRec.sources.length) out.perfSources = perfRec.sources;
+    if(perfRec.marks.length) out.perfMarks = perfRec.marks;
+    if(perfRec.range) out.perfLoop = {a:perfRec.range[0], b:perfRec.range[1], on:!!perfRec.loop};
+    if(perfRec.audio) out.perfAudio = perfRec.audio;
+    if(perfRec.orig && opts.orig !== false && perfRec.orig !== perfRec.data) out.perfOrig = perfRec.orig;
+  }
+  const used = mediaInUse();
+  const refs = [];
+  for(const id of used){ const e = mediaGet(id); if(e) refs.push(mediaRefOf(e)); }
+  /* footage the patch asked for and never got is still footage it needs */
+  for(const r of mediaWanted) if(!refs.some(x=>x.id === r.id) && used.has(r.id)) refs.push(r);
+  if(refs.length) out.media = refs;
+  if(patchExt) out.ext = JSON.parse(JSON.stringify(patchExt));
+  return JSON.parse(JSON.stringify(out));
+}
+/* a take as a patch has it, into the recorder */
+function loadTakeFromPatch(st){
+  if(perfRec.mode !== "off") perfStop();
+  perfRec.data = BI.takeNormalize(st.perfTake);
+  perfRec.len = BI.takeLength(perfRec.data, st.perfLen);
+  perfRec.v = BI.takeVersion(st);
+  perfRec.sources = (Array.isArray(st.perfSources) ? st.perfSources : []).map(x=>BI.sourceNormalize(x));
+  perfRec.marks = (Array.isArray(st.perfMarks) ? st.perfMarks : [])
+    .filter(m=>m && isFinite(+m.t)).map(m=>({t:+m.t, name:String(m.name || "")})).sort((a,b)=>a.t-b.t);
+  const lp = st.perfLoop;
+  perfRec.range = (lp && isFinite(+lp.a) && isFinite(+lp.b) && +lp.b > +lp.a) ? [+lp.a, +lp.b] : null;
+  if(lp && lp.on !== undefined) perfRec.loop = !!lp.on;
+  perfRec.audio = (st.perfAudio && typeof st.perfAudio === "object") ? {media:String(st.perfAudio.media || ""), offset:+st.perfAudio.offset || 0, name:String(st.perfAudio.name || "")} : null;
+  perfRec.orig = Array.isArray(st.perfOrig) ? BI.takeNormalize(st.perfOrig) : BI.clone(perfRec.data);
+  perfRec.held.clear(); perfRec.dubPts.clear(); perfRec.dubFrom.clear();
+  perfRec.t = 0; perfRec.cursor = 0;
+  perfRec.rev++;
+  for(const k in perfSrcAt) delete perfSrcAt[k];
+  if(typeof refreshMarksUI === "function") refreshMarksUI();
 }
 /* patches from before the mixer was split carry one combined value, where 13
    and 14 were keys and 15-19 were blends. Unpack them into the three stages. */
@@ -10224,7 +11135,21 @@ function restoreState(st){
   if(typeof syncChanInputUI === "function") syncChanInputUI();
   if(st.snapSlots) for(let i=0;i<SNAP_N;i++) snapSlots[i] = st.snapSlots[i] || null;
   if(st.snapGlide !== undefined) snapGlide = st.snapGlide;
-  if(st.perfTake){ perfRec.data = st.perfTake; perfRec.len = st.perfLen || 0; }
+  if(st._take){
+    /* an undo or redo: the take as it was, by reference */
+    if(perfRec.mode === "rec") perfStop();
+    Object.assign(perfRec, st._take);
+    perfRec.rev++;
+    perfRec.held.clear(); perfRec.dubPts.clear(); perfRec.dubFrom.clear();
+    if(typeof refreshMarksUI === "function") refreshMarksUI();
+  } else if(st.perfTake) loadTakeFromPatch(st);
+  applyGradeGuardState(st);
+  if(st.srcFile) for(const ch of CHANNELS){
+    const spec = st.srcFile[ch];
+    if(!spec) continue;
+    if(SRC[ch].mode === "file" && SRC[ch].mediaId === spec.media) continue;
+    applySourceSpec(ch, spec, {quiet:true});
+  }
   if(typeof refreshSnapUI === "function"){ refreshSnapUI(); refreshPerfUI(); }
   if(st.activeChan) setActiveChan(st.activeChan);
   refreshToggles();
@@ -10377,6 +11302,7 @@ function resetGlobals(){
   if(typeof refreshLayerUI === "function") refreshLayerUI();
   for(const ch of CHANNELS) genMode[ch] = {shape:0, wave:0, col:1};
   copyDest = BUSPAIR[activeChan];
+  resetGradeGuard();
   { const lb=document.getElementById("btnLinkChans"); if(lb) lb.classList.remove("on"); }
 }
 function initPatch(){
@@ -10407,35 +11333,17 @@ function initPatch(){
 document.getElementById("btnInit").onclick = initPatch;
 
 /* save / load */
-document.getElementById("btnSave").onclick = ()=>{
-  const snap = snapshotAll();
-  const state = {app:"bendr", v:5, chan:snap.chan, master:snap.master, routes, audioCfg,
-    fbTrailMode, rescanMode, keyChroma, mixMode, edgeMode, wipeInv, activeChan, linkChans,
-    mixMode2, wipeInv2, mixModeM, wipeInvM,
-    mixBlend, mixBlend2, mixBlendM, mixKey, mixKey2, mixKeyM,
-    fbWrap, fbMirror, fbBlend, fbNL, fbInvert, fbFlip, fbTap, outModel, osdMode, osdDate, fieldSrc, flowField, flowEdge,
-    chainOrder: chainOrder.slice(), stageEnabled: {...stageEnabled}, secBypass: {...secBypass},
-    busSrc: {b1:busSrc.b1.slice(), b2:busSrc.b2.slice()},
-    mixTopo, laySrc: laySrc.slice(), layBlend: layBlend.slice(), layKeyMode: layKeyMode.slice(),
-    genMode: JSON.parse(JSON.stringify(genMode)),
-    snapSlots, snapGlide, perfTake: perfRec.data, perfLen: perfRec.len,
-    srcMode: (()=>{ const o={}; for(const ch of CHANNELS){
-      const m = SRC[ch].mode;
-      /* a shader is a generated source like any other, and its code is the
-         source: without it the mode restores to a channel with nothing on it */
-      if(m==="pattern"||m==="synth"||m==="text"||m==="feed"||m==="glsl")
-        o[ch] = {mode:m, pattern:SRC[ch].pattern, feed:SRC[ch].feed,
-                 glsl:SRC[ch].glsl, glslF0:SRC[ch].glslF0, glslF2:SRC[ch].glslF2};
-    } return o; })(),
-    srcText: (()=>{ const o={}; for(const ch of CHANNELS) o[ch] = {...SRC[ch].text}; return o; })()};
-  state.mods = JSON.parse(JSON.stringify(mods));
+document.getElementById("btnSave").onclick = async ()=>{
+  /* footage still being identified is named by its hash once that is known */
+  try{ await mediaSettle(); }catch(e){}
+  const state = serializePatch();
   const blob = new Blob([JSON.stringify(state,null,1)], {type:"application/json"});
   dl(URL.createObjectURL(blob), "bendr-"+stamp()+".json");
   toast("State saved");
 };
 document.getElementById("btnLoad").onclick = ()=>{ fileIn.accept=".json"; fileIn.click(); };
 function loadStateFile(f){
-  f.text().then(txt=>{
+  return f.text().then(txt=>{
     try{
       const s = JSON.parse(txt);
       /* any stray .json used to load as a patch and wipe the current one */
@@ -10443,8 +11351,9 @@ function loadStateFile(f){
         toast("That .json is not a BENDR patch", true); return;
       }
       pushHistory();
-      restoreState(s);
-      toast("State loaded: "+f.name);
+      loadPatch(s);
+      const miss = mediaMissing();
+      toast("State loaded: "+f.name + (miss.length ? "  \u00b7  "+miss.length+" file"+(miss.length===1?"":"s")+" to relink: drop "+(miss.length===1?"it":"them")+" on the window" : ""), !!miss.length);
     }catch(e){ console.error(e); toast("Couldn't load that file: "+e.message, true); }
   });
 }
@@ -10458,6 +11367,16 @@ function dl(url, name){
   setTimeout(()=>URL.revokeObjectURL(url), 30000);
 }
 
+
+/* Load a patch object, from a file, the API or another app: the one way in.
+   Remembers the media it asks for (so anything missing can be relinked by
+   dropping it on the window) and keeps anything another app stored in it. */
+function loadPatch(st){
+  mediaWanted = BI.patchMedia(st).refs;
+  patchExt = (st.ext && typeof st.ext === "object") ? JSON.parse(JSON.stringify(st.ext)) : null;
+  restoreState(st);
+  if(typeof renderMediaPanel === "function") renderMediaPanel();
+}
 /* ---------------- inputs: each channel owns its own source ---------------- */
 /* Patterns and text are drawn on their own 2D canvas and then fitted to the
    raster, so that canvas has to be the raster's shape or everything generated
@@ -10534,20 +11453,22 @@ const IMG_ANIM_RE = /\.(gif|webp|apng)$/i;
    corruption, the enhancer, the scan processor — then has something to chew on
    that never changes, which is exactly the condition under which a feedback
    patch develops properly. */
-function handleImageFile(f, ch){
+function handleImageFile(f, ch, opts){
   const S = SRC[ch];
   stopCam(ch);
   try{ S.video.pause(); }catch(e){}
   S.video.srcObject = null;
   S.video.removeAttribute("src");
-  if(S.objUrl){ try{ URL.revokeObjectURL(S.objUrl); }catch(e){} }
-  S.objUrl = URL.createObjectURL(f);
+  /* every file goes through the media bin, which owns its URL: a channel
+     never revokes one, because another channel or a take may be using it */
+  const ent = mediaEnsure(f, opts);
+  S.objUrl = ent.url; S.mediaId = ent.id;
   if(!S.img){ S.img = new Image(); S.img.decoding = "async"; }
   S.img.onload = ()=>{
     S.stillDirty = true;
     S.aspect = (S.img.naturalWidth || 16) / (S.img.naturalHeight || 9);
     syncChanInputUI();
-    toast("Channel "+ch+": "+f.name+"  "+S.img.naturalWidth+"x"+S.img.naturalHeight);
+    if(!(opts && opts.quiet)) toast("Channel "+ch+": "+f.name+"  "+S.img.naturalWidth+"x"+S.img.naturalHeight);
   };
   S.img.onerror = ()=>{ toast("Couldn't decode that image", true); };
   S.img.src = S.objUrl;
@@ -10561,18 +11482,17 @@ function handleImageFile(f, ch){
   S.speed = 1;
   syncChanInputUI();
 }
-function handleFile(f, ch){
+function handleFile(f, ch, opts){
   ch = ch || activeChan;
-  if(f.name.endsWith(".json")){ loadStateFile(f); return; }
-  if((f.type && f.type.startsWith("image/")) || IMG_RE.test(f.name)){ handleImageFile(f, ch); return; }
-  if(!f.type.startsWith("video/") && !/\.(mp4|mov|webm|m4v|mkv)$/i.test(f.name)){ toast("Not a video or image file", true); return; }
+  if(/\.json$/i.test(f.name)){ loadStateFile(f); return; }
+  if((f.type && f.type.startsWith("image/")) || IMG_RE.test(f.name)){ handleImageFile(f, ch, opts); return; }
+  if(!(f.type||"").startsWith("video/") && !/\.(mp4|mov|webm|m4v|mkv)$/i.test(f.name)){ toast("Not a video or image file", true); return; }
   const S = SRC[ch];
   stopCam(ch);
   S.still = false; S.stillAnim = false;
   S.video.srcObject = null;
-  /* the previous clip's blob keeps the whole file resident until it is revoked */
-  if(S.objUrl){ try{ URL.revokeObjectURL(S.objUrl); }catch(e){} }
-  S.objUrl = URL.createObjectURL(f);
+  const ent = mediaEnsure(f, opts);
+  S.objUrl = ent.url; S.mediaId = ent.id;
   S.video.src = S.objUrl;
   S.name = f.name;
   S.speed = 1;
@@ -10582,7 +11502,7 @@ function handleFile(f, ch){
   S.mode = "file";
   if(ch === "A"){ hookVideoAudio(); applyMute(); }
   syncChanInputUI();
-  toast("Channel "+ch+": "+f.name+" ("+(f.size/1048576).toFixed(0)+" MB, streaming from disk)");
+  if(!(opts && opts.quiet)) toast("Channel "+ch+": "+f.name+" ("+(f.size/1048576).toFixed(0)+" MB, streaming from disk)");
   setTimeout(()=>{
     if(S.mode==="file" && S.video.readyState < 2)
       toast("This browser can't decode that codec — try Chrome, or convert to H.264/WebM", true);
@@ -11034,6 +11954,8 @@ const noiseImg = noiseCtx.createImageData(240,135);
 function drawPattern(S, t){
   const pat = S.pat, w = S.patCanvas.width, h = S.patCanvas.height;
   const patternType = S.pattern;
+  /* "black": a channel with nothing on it, which a take can ask for */
+  if(patternType === "black"){ pat.fillStyle = "#000"; pat.fillRect(0, 0, w, h); return; }
   if(patternType === "bars"){
     const bars = ["#c0c0c0","#c0c000","#00c0c0","#00c000","#c000c0","#c00000","#0000c0"];
     const bw = w/bars.length;
@@ -11511,8 +12433,239 @@ function copySource(from, to){
     B.video.play().catch(()=>{});
   }
   B.has = A.has;
+  B.mediaId = A.mediaId; B.objUrl = A.objUrl;
   syncChanInputUI();
 }
+
+/* ---------------- media bin ----------------
+   Every clip and still loaded in this session, kept by what it IS rather than
+   what it is called: the key is a hash of its content, the same hash any other
+   program computes for the same file (BENDR_INTERCHANGE.contentHash). A file
+   that is already here is never read, decoded or sent again, wherever it comes
+   from: dropped twice, named differently, or arriving from another app that
+   has asked first which hashes BENDR already holds.
+
+   An entry exists from the moment a file is loaded, under a provisional id; the
+   hash follows a moment later (it means reading the file) and the entry is
+   filed under it then. A patch refers to media by that hash, so a patch saved
+   in one session finds its footage again in the next, and anything missing is
+   listed by name and size so the right file can be dropped back on. */
+const mediaBin = new Map();          /* id -> entry */
+const mediaByHash = new Map();       /* hash -> entry */
+let mediaSeq = 0;
+function mediaRefOf(e){
+  const r = {id:e.id, name:e.name, hash:e.hash || "", mime:e.mime || "", bytes:e.bytes || 0, kind:e.kind};
+  if(e.animated) r.animated = true;
+  return r;
+}
+/* the entry for a file, made if need be; the hash is filled in behind it */
+function mediaEnsure(f, opts){
+  opts = opts || {};
+  if(opts.mediaId && mediaBin.has(opts.mediaId)) return mediaBin.get(opts.mediaId);
+  for(const e of mediaBin.values()) if(e.file === f) return e;
+  const e = {id: opts.hash || ("local"+(++mediaSeq)), name: f.name || "media", hash: opts.hash || "",
+             mime: f.type || "", bytes: f.size || 0, kind: BI.mediaKindOf(f.name, f.type),
+             file: f, url: URL.createObjectURL(f), at: Date.now()};
+  if(IMG_ANIM_RE.test(e.name)) e.animated = true;
+  if(opts.hash && mediaByHash.has(opts.hash)){ URL.revokeObjectURL(e.url); return mediaByHash.get(opts.hash); }
+  mediaBin.set(e.id, e);
+  if(e.hash) mediaByHash.set(e.hash, e);
+  else mediaHashLater(e);
+  refreshMediaUI();
+  return e;
+}
+const mediaHashing = new Map();      /* id -> promise of the hash */
+function mediaHashLater(e){
+  if(mediaHashing.has(e.id)) return mediaHashing.get(e.id);
+  const pr = BI.contentHash(e.file).then(r=>{
+    const old = e.id;
+    const dup = mediaByHash.get(r.hash);
+    e.hash = r.hash;
+    if(dup && dup !== e){
+      /* the same footage twice: keep the first entry and point everything at it */
+      for(const ch of CHANNELS) if(SRC[ch].mediaId === old){ SRC[ch].mediaId = dup.id; }
+      mediaBin.delete(old);
+      URL.revokeObjectURL(e.url);
+      for(const ch of CHANNELS) if(SRC[ch].objUrl === e.url){
+        SRC[ch].objUrl = dup.url;
+        if(SRC[ch].still && SRC[ch].img) SRC[ch].img.src = dup.url;
+        else { const t = SRC[ch].video.currentTime; SRC[ch].video.src = dup.url; try{ SRC[ch].video.currentTime = t; }catch(x){} SRC[ch].video.play().catch(()=>{}); }
+      }
+      mediaRetarget(old, dup.id);
+      refreshMediaUI();
+      return dup.hash;
+    }
+    mediaBin.delete(old);
+    e.id = r.hash;
+    mediaBin.set(e.id, e);
+    mediaByHash.set(e.hash, e);
+    for(const ch of CHANNELS) if(SRC[ch].mediaId === old) SRC[ch].mediaId = e.id;
+    mediaRetarget(old, e.id);
+    refreshMediaUI();
+    return e.hash;
+  }).catch(err=>{ console.warn("media hash failed", err); return ""; })
+    .finally(()=>mediaHashing.delete(e.id));
+  mediaHashing.set(e.id, pr);
+  return pr;
+}
+/* a provisional id that has become a hash: anything recorded under the old
+   name (the take's source table) follows it */
+function mediaRetarget(from, to){
+  if(typeof perfRec === "undefined") return;
+  for(const s of perfRec.sources) if(s && s.kind === "file" && s.media === from) s.media = to;
+}
+/* wait for every hash in flight, so a save names footage by what it is */
+function mediaSettle(){ return Promise.all([...mediaHashing.values()]); }
+/* add bytes that arrived from elsewhere, already identified by their hash */
+function mediaAddBlob(blob, ref){
+  ref = BI.mediaRefNormalize(ref) || {};
+  const key = ref.hash || ref.id;
+  if(key && mediaByHash.has(key)) return mediaByHash.get(key);
+  if(key && mediaBin.has(key)) return mediaBin.get(key);
+  const f = (typeof File === "function" && !(blob instanceof File))
+    ? new File([blob], ref.name || "media", {type: ref.mime || blob.type || ""}) : blob;
+  return mediaEnsure(f, {hash: ref.hash || ""});
+}
+function mediaHas(hashOrId){ return mediaByHash.has(hashOrId) || mediaBin.has(hashOrId); }
+function mediaGet(hashOrId){ return mediaByHash.get(hashOrId) || mediaBin.get(hashOrId) || null; }
+function mediaInUse(){
+  const used = new Set();
+  for(const ch of CHANNELS) if(SRC[ch].mode === "file" && SRC[ch].mediaId) used.add(SRC[ch].mediaId);
+  if(typeof perfRec !== "undefined") for(const s of perfRec.sources) if(s && s.kind === "file" && s.media) used.add(s.media);
+  if(typeof perfRec !== "undefined" && perfRec.audio && perfRec.audio.media) used.add(perfRec.audio.media);
+  return used;
+}
+/* let go of everything no channel and no take refers to */
+function mediaForgetUnused(){
+  const used = mediaInUse();
+  let n = 0;
+  for(const [id, e] of [...mediaBin]){
+    if(used.has(id)) continue;
+    try{ URL.revokeObjectURL(e.url); }catch(x){}
+    mediaBin.delete(id); if(e.hash) mediaByHash.delete(e.hash); n++;
+  }
+  refreshMediaUI();
+  return n;
+}
+/* media a patch names that is not here: the relink list */
+let mediaWanted = [];                /* refs, from the last patch loaded */
+function mediaMissing(){
+  return mediaWanted.filter(r=>!mediaHas(r.hash || r.id) && !mediaHas(r.id));
+}
+/* Dropped files that answer the relink list. A file matches by hash first,
+   then by name and size (the file was renamed, or the hash is still being
+   worked out); once matched, whatever was waiting on it loads. */
+async function mediaRelink(files){
+  const want = mediaMissing();
+  if(!want.length) return [];
+  const got = [];
+  for(const f of files){
+    let ref = want.find(r=>r.name === f.name && (!r.bytes || r.bytes === f.size));
+    let hash = "";
+    try{ hash = (await BI.contentHash(f)).hash; }catch(e){}
+    const byHash = want.find(r=>r.hash && r.hash === hash);
+    if(byHash) ref = byHash;
+    if(!ref) continue;
+    const e = mediaEnsure(f, {hash: hash || ref.hash});
+    if(ref.id !== e.id){ mediaBin.set(ref.id, e); }
+    got.push({ref, file:f});
+  }
+  if(got.length) mediaResolveWaiting();
+  refreshMediaUI();
+  return got;
+}
+/* channels whose saved file source was waiting for its media */
+const srcWaiting = {};               /* ch -> spec */
+function mediaResolveWaiting(){
+  for(const ch of CHANNELS){
+    const spec = srcWaiting[ch];
+    if(spec && mediaGet(spec.media)){ delete srcWaiting[ch]; applySourceSpec(ch, spec, {quiet:true}); }
+  }
+}
+
+/* ---------------- source specs ----------------
+   What a channel is looking at, in terms another program can write and a take
+   can record (BENDR_INTERCHANGE.sourceNormalize describes the shape). */
+function currentSourceSpec(ch){
+  const S = SRC[ch];
+  const m = S.mode;
+  if(m === "pattern") return {kind:"pattern", pattern:S.pattern};
+  if(m === "synth") return {kind:"synth", gen:Object.assign({}, genMode[ch] || {shape:0, wave:0, col:1})};
+  if(m === "text") return {kind:"text", text:Object.assign({}, S.text)};
+  if(m === "glsl") return {kind:"glsl", code:S.glsl, f0:S.glslF0, f2:S.glslF2};
+  if(m === "feed") return {kind:"feed", feed:S.feed};
+  if(m === "file"){
+    const o = {kind:"file", media: S.mediaId || S.name || "", speed: S.speed};
+    if(S.still) o.still = true;
+    if(S.stillAnim) o.animated = true;
+    if(!S.still && S.video && S.video.loop === false) o.loop = false;
+    return o;
+  }
+  return {kind:"none"};
+}
+/* Put a source on a channel. For a file, the footage has to be in the bin; if
+   it is not, the channel waits for it (it is on the relink list) and says so. */
+function applySourceSpec(ch, spec, opts){
+  spec = BI.sourceNormalize(spec);
+  opts = opts || {};
+  if(!spec) return false;
+  const S = SRC[ch];
+  if(spec.kind !== "file") delete srcWaiting[ch];
+  if(spec.kind === "file"){
+    const e = mediaGet(spec.media);
+    if(!e){ srcWaiting[ch] = spec; if(!opts.quiet) toast("Channel "+ch+" is waiting for "+(spec.media||"its footage")+" — drop the file on the window", true); return false; }
+    const same = S.mode === "file" && S.mediaId === e.id;
+    if(!same){
+      if(e.kind === "image") handleImageFile(e.file, ch, {mediaId:e.id, quiet:true});
+      else handleFile(e.file, ch, {mediaId:e.id, quiet:true});
+    }
+    if(!S.still){
+      setSpeed(spec.speed || 1, ch);
+      S.video.loop = spec.loop !== false;
+      if(opts.at !== undefined && isFinite(opts.at)){
+        const want = (spec.in || 0) + opts.at*(spec.speed || 1);
+        const seek = ()=>{ try{ const d = S.video.duration; S.video.currentTime = (d && isFinite(d)) ? (S.video.loop ? want % d : Math.min(want, d - 0.001)) : want; }catch(x){} };
+        if(S.video.readyState >= 1) seek(); else S.video.addEventListener("loadedmetadata", seek, {once:true});
+      }
+    }
+    return true;
+  }
+  stopCam(ch);
+  if(S.mode === "file"){ try{ S.video.pause(); }catch(e){} S.still = false; S.stillAnim = false; }
+  if(spec.kind === "none"){ S.mode = "pattern"; S.pattern = "black"; S.name = "none"; }
+  if(spec.kind === "pattern"){ S.mode = "pattern"; S.pattern = spec.pattern; S.name = "pattern"; }
+  if(spec.kind === "synth"){ S.mode = "synth"; S.name = "synth"; genMode[ch] = Object.assign({shape:0, wave:0, col:1}, spec.gen || {}); }
+  if(spec.kind === "text"){ S.mode = "text"; S.name = "text"; Object.assign(S.text, spec.text || {}); }
+  if(spec.kind === "glsl"){
+    S.mode = "glsl"; S.name = "glsl";
+    if(S.glsl !== spec.code || S.glslF0 !== spec.f0 || S.glslF2 !== spec.f2){ S.glsl = spec.code; S.glslF0 = spec.f0 || "none"; S.glslF2 = spec.f2 || "none"; S.glslProg = null; S.glslErr = ""; }
+  }
+  if(spec.kind === "feed"){ S.mode = "feed"; S.feed = spec.feed; S.name = "feed"; }
+  if(spec.clock !== undefined) S.patClock = spec.clock;
+  if(!opts.noUI) syncChanInputUI();
+  return true;
+}
+/* Clear everything a channel remembers from frame to frame: the feedback and
+   delay buffers, the sync model, the shake. A take marks the places a source
+   starts again from nothing, so a replay is the same every time. */
+function flushChannelState(ch){
+  const c = chanRT[ch];
+  if(c && c.allocated){
+    for(const k in c){ const rt = c[k]; if(rt && rt.fbo && rt.tex && typeof clearRT === "function") clearRT(rt); }
+    if(c.ring){ for(const rt of c.ring) if(rt && rt.fbo) clearRT(rt); c.ringW = 0; c.ringFilled = 0; }
+    c.flowLast = -99;
+    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+  }
+  if(typeof autoGain !== "undefined") autoGain[ch] = 1;
+  if(typeof vrollpos !== "undefined") vrollpos[ch] = 0;
+  if(typeof humpos !== "undefined") humpos[ch] = 0;
+  if(typeof syncState !== "undefined") delete syncState[ch];
+  if(typeof shakeT !== "undefined") shakeT[ch] = 0;
+  if(typeof shakeOff !== "undefined" && shakeOff[ch]){ shakeOff[ch].x = 0; shakeOff[ch].y = 0; }
+  SRC[ch].glslFrame = 0;
+}
+let mediaUI = null;
+function refreshMediaUI(){ if(typeof renderMediaPanel === "function") renderMediaPanel(); }
 /* ---------------- record / snapshot / fullscreen ---------------- */
 let recorder=null, recChunks=[], recStart=0, recTimer=null;
 /* Every chunk the recorder produced was held in memory until you pressed stop,
@@ -11954,53 +13107,264 @@ window.__snapHit = i=>{ if(snapStoreArm){ snapStore(i); snapStoreArm=false; } el
    Samples every base value 24 times a second and stores only what changed, so
    a long take is a few hundred kilobytes rather than a video. Playing it back
    moves the controls, which means the same performance can be replayed against
-   different footage. */
-const perfRec = {mode:"off", data:[], t:0, len:0, loop:true, cursor:0, acc:0};
+   different footage.
+
+   A take (format version 2, BENDR_INTERCHANGE describes it) also carries what
+   each channel is looking at and when that changes, the places a channel's
+   memory starts again from nothing, the macros, the mode switches, the grade's
+   palette and the frame guard. Version 1 takes, which have none of those, play
+   exactly as they always did.
+
+   Editing a take without throwing it away:
+   - Touch any control while a take plays and it is yours: playback stops
+     writing that one control and leaves the rest running. RELEASE hands it
+     back to the take.
+   - With OVERDUB on, what you do with a control you have taken over is
+     written into the take when you release it, over the stretch you held it,
+     and the take carries on from there exactly as before.
+   - Right-click a control for CLEAR (it holds one value for the whole take)
+     and RESTORE (its original movement comes back from the take as it was
+     first recorded or imported).
+   - IN and OUT mark a passage; LOOP with a passage marked loops just that. */
+const perfRec = {mode:"off", data:[], t:0, len:0, loop:true, cursor:0, acc:0,
+  v:2, sources:[], marks:[], range:null, orig:null, audio:null,
+  held:new Set(), dub:false, dubPts:new Map(), dubFrom:new Map(), rev:0};
 const PERF_HZ = 24;
+const PERF_SW = Object.keys(BI.SWITCHES).filter(n=>n !== "act" && n !== "pal" && n !== "fg");
+function swPath(n){ return BI.SWITCHES[n]; }
+function swGet(n){
+  const path = swPath(n);
+  if(path.indexOf("busSrc.") === 0){ const q = path.split("."); return busSrc[q[1]][+q[2]]; }
+  return eval(path);
+}
+function swSet(n, v){
+  const path = swPath(n);
+  if(!path) return;
+  if(path.indexOf("busSrc.") === 0){
+    const q = path.split(".");
+    if(CHANNELS.indexOf(v) >= 0){ busSrc[q[1]][+q[2]] = v; if(typeof refreshBusUI === "function") refreshBusUI(); }
+    return;
+  }
+  if(path === "activeChan"){ if(CHANNELS.indexOf(v) >= 0) setActiveChan(v); return; }
+  eval(path+" = v");
+  if(path === "mixTopo" && typeof refreshLayerUI === "function") refreshLayerUI();
+}
 function perfFlat(){
   const o = {};
   for(const ch of CHANNELS){ const cb = chanBase[ch]; for(const p of CLIST) o[ch+":"+p.id] = cb[p.id]; }
   for(const p of MLIST) o["M:"+p.id] = mBase[p.id];
   for(const k in bendHeld) o["#"+k] = bendHeld[k] ? 1 : 0;
-  o["#mix"] = mixMode; o["#mix2"] = mixMode2; o["#mixM"] = mixModeM;
-  o["#wrap"] = fbWrap; o["#nl"] = fbNL; o["#blend"] = fbBlend; o["#mir"] = fbMirror;
-  o["#ff"] = flowField; o["#fe"] = flowEdge; o["#model"] = outModel; o["#field"] = fieldSrc;
+  for(const n of PERF_SW) o["#"+n] = swGet(n);
+  o["#pal"] = BI.paletteString(gradePalette);
+  o["#fg"] = BI.guardString(frameGuard);
+  for(const ch of CHANNELS) o["#fg:"+ch] = frameGuardCh[ch] ? BI.guardString(frameGuardCh[ch]) : "";
+  for(const m of mods) if(m.type === "macro") o["@"+m.id] = m.val;
   return o;
 }
 function perfApply(k, v){
-  if(k.charAt(0) === "#"){
+  const c0 = k.charAt(0);
+  if(c0 === "#"){
     const n = k.slice(1);
     if(n in bendHeld){ bendHeld[n] = !!v; markBend(n, !!v); return; }
-    const map = {mix:"mixMode", mix2:"mixMode2", mixM:"mixModeM", wrap:"fbWrap", nl:"fbNL",
-                 blend:"fbBlend", mir:"fbMirror", ff:"flowField", fe:"flowEdge",
-                 model:"outModel", field:"fieldSrc"};
-    if(map[n]) eval(map[n]+" = v");
+    if(n === "pal"){ setGradePalette(BI.paletteFrom(v)); return; }
+    if(n === "fg"){ frameGuard = BI.guardParse(v) || BI.guardDefault("free"); bumpParams(); refreshGuardUI(); return; }
+    if(n.indexOf("fg:") === 0){
+      const ch = n.slice(3);
+      if(CHANNELS.indexOf(ch) < 0) return;
+      if(v) frameGuardCh[ch] = BI.guardParse(v); else delete frameGuardCh[ch];
+      bumpParams(); refreshGuardUI(); return;
+    }
+    if(BI.SWITCHES[n]) swSet(n, v);
+    return;
+  }
+  if(c0 === "@"){
+    const m = modById(k.slice(1));
+    if(m && m.type === "macro") m.val = v;
     return;
   }
   const i = k.indexOf(":");
+  if(i < 0) return;
   const ch = k.slice(0,i), id = k.slice(i+1);
+  if(!P[id]) return;
   if(ch === "M") mBase[id] = v; else if(chanBase[ch]) chanBase[ch][id] = v;
+}
+/* what a keyframe does besides moving controls: change a channel's source, or
+   start a channel's memory again from nothing */
+function perfFrameExtras(f, at){
+  if(f.src) for(const ch in f.src){
+    const spec = perfRec.sources[f.src[ch]];
+    if(spec && CHANNELS.indexOf(ch) >= 0){
+      applySourceSpec(ch, spec, {quiet:true, noUI: ch !== activeChan, at: Math.max(0, perfRec.t - f.t)});
+      if(spec.kind !== "file") SRC[ch].patClock = spec.clock || 0;
+      perfSrcAt[ch] = {spec, t:f.t};
+    }
+  }
+  if(f.reset) for(const ch of f.reset) if(CHANNELS.indexOf(ch) >= 0){
+    flushChannelState(ch);
+    const S = SRC[ch];
+    if(S.mode !== "file") S.patClock = (perfSrcAt[ch] && perfSrcAt[ch].spec.clock) || 0;
+  }
+}
+const perfSrcAt = {};                /* ch -> {spec, t}: the source a take put there, and when */
+let perfIdx = null, perfIdxRev = -1;
+function perfIndex(){
+  if(perfIdx && perfIdxRev === perfRec.rev) return perfIdx;
+  perfIdx = BI.takeIndex(perfRec.data); perfIdxRev = perfRec.rev;
+  return perfIdx;
+}
+function perfChanged(){ perfRec.rev++; patchDirty++; }
+/* the whole rig as the take has it at t: every control, each channel's source */
+function perfSeek(t, opts){
+  if(!perfRec.data.length) return;
+  t = Math.max(0, Math.min(perfRec.len || 0, t));
+  const s = BI.takeSample(perfIndex(), t);
+  perfRec.t = t;
+  for(const k in s.v) if(!perfRec.held.has(k)) perfApply(k, s.v[k]);
+  for(const ch in s.src){
+    const spec = perfRec.sources[s.src[ch]];
+    if(!spec) continue;
+    const at = s.srcAt[ch] || 0;
+    applySourceSpec(ch, spec, {quiet:true, noUI:true, at: t - at});
+    /* a generated source's clock is where it would have got to */
+    if(spec.kind !== "file") SRC[ch].patClock = (spec.clock || 0) + (t - at)*(SRC[ch].speed || 1);
+    perfSrcAt[ch] = {spec, t:at};
+  }
+  /* the memory of a channel starts again at a seek: what it would have held
+     depends on frames that were never drawn, which is what PRE-ROLL is for */
+  if(!opts || !opts.keepState) for(const ch of CHANNELS) flushChannelState(ch);
+  perfRec.cursor = BI.takeCursor(perfRec.data, t);
+  perfLast = perfFlat();
+  perfAudioSync(true);
+  syncChanInputUI(); refreshUI(); refreshToggles();
 }
 let perfLast = null;
 function perfStart(){
   perfRec.data = [{t:0, v:perfFlat()}];
+  perfRec.sources = []; perfRec.marks = []; perfRec.range = null; perfRec.orig = null; perfRec.audio = null;
+  perfRec.held.clear(); perfRec.dubPts.clear(); perfRec.dubFrom.clear();
+  perfRec.v = 2;
+  perfSrcLast = {};
+  perfNoteSources(perfRec.data[0]);
   perfLast = {...perfRec.data[0].v};
   perfRec.mode = "rec"; perfRec.t = 0; perfRec.acc = 0; perfRec.cursor = 0;
+  perfChanged();
   refreshPerfUI(); toast("Recording performance — every control you touch is being written down");
 }
+/* a source change while recording goes into the take as a keyframe's src */
+let perfSrcLast = {};
+function perfNoteSources(frame){
+  for(const ch of CHANNELS){
+    const spec = currentSourceSpec(ch);
+    const key = BI.sourceKey(spec);
+    if(perfSrcLast[ch] === key) continue;
+    perfSrcLast[ch] = key;
+    let i = perfRec.sources.findIndex(s=>BI.sourceKey(s) === key);
+    if(i < 0){ perfRec.sources.push(BI.sourceNormalize(spec)); i = perfRec.sources.length - 1; }
+    (frame.src || (frame.src = {}))[ch] = i;
+  }
+}
 function perfStop(){
-  if(perfRec.mode === "rec") perfRec.len = perfRec.t;
-  perfRec.mode = "off"; refreshPerfUI();
+  if(perfRec.mode === "rec"){
+    perfRec.len = perfRec.t;
+    if(!perfRec.orig) perfRec.orig = BI.clone(perfRec.data);
+  }
+  if(perfRec.mode === "play") perfReleaseAll(true);
+  perfRec.mode = "off";
+  perfAudioSync(false);
+  refreshPerfUI();
 }
-function perfPlay(){
+function perfPlay(from){
   if(!perfRec.data.length){ toast("Nothing recorded yet", true); return; }
-  perfRec.mode = "play"; perfRec.t = 0; perfRec.cursor = 0; perfRec.acc = 0;
-  /* the opening keyframe puts the rig back where the take started */
-  const f0 = perfRec.data[0];
-  for(const k in f0.v) perfApply(k, f0.v[k]);
-  refreshUI(); refreshToggles(); refreshPerfUI();
+  perfRec.mode = "play"; perfRec.acc = 0;
+  const a = (perfRec.range && perfRec.loop) ? perfRec.range[0] : 0;
+  perfSeek(from !== undefined ? from : a);
+  refreshPerfUI();
 }
-function perfClear(){ perfRec.data = []; perfRec.len = 0; perfRec.mode = "off"; refreshPerfUI(); }
+function perfClear(){
+  perfRec.data = []; perfRec.len = 0; perfRec.mode = "off";
+  perfRec.sources = []; perfRec.marks = []; perfRec.range = null; perfRec.orig = null; perfRec.audio = null;
+  perfRec.held.clear(); perfRec.dubPts.clear(); perfRec.dubFrom.clear();
+  perfChanged(); refreshPerfUI();
+}
+/* ---- taking over, overdubbing, releasing ---- */
+function perfTakeOver(k){
+  if(perfRec.held.has(k)) return;
+  perfRec.held.add(k);
+  if(perfRec.dub){ perfRec.dubFrom.set(k, perfRec.t); perfRec.dubPts.set(k, []); }
+  refreshHeldUI();
+}
+/* hand a control back to the take. With overdub on, what was done with it
+   while it was held is written in first; either way it then follows the take
+   from where the take has got to. */
+function perfRelease(k, quiet){
+  if(!perfRec.held.has(k)) return;
+  perfRec.held.delete(k);
+  const pts = perfRec.dubPts.get(k);
+  if(pts && pts.length){
+    pushHistory();
+    const t0 = perfRec.dubFrom.get(k), t1 = perfRec.t;
+    perfRec.data = t1 >= t0 ? BI.takeOverdub(perfRec.data, k, pts, t0, t1)
+                            : BI.takeOverdub(perfRec.data, k, pts.filter(p=>p[0] >= t0), t0, perfRec.len);
+    perfChanged();
+    if(!quiet) toast("Overdub written: "+perfKeyName(k));
+  }
+  perfRec.dubPts.delete(k); perfRec.dubFrom.delete(k);
+  /* back to the take's value right now */
+  const s = BI.takeSample(perfIndex(), perfRec.t);
+  if(k in s.v) perfApply(k, s.v[k]);
+  if(perfLast) perfLast[k] = perfFlat()[k];
+  refreshHeldUI(); refreshUIThrottled(true);
+}
+function perfReleaseAll(quiet){ for(const k of [...perfRec.held]) perfRelease(k, quiet); }
+function perfKeyName(k){
+  const pk = BI.parseKey(k);
+  if(pk.kind === "master") return (P[pk.id] ? P[pk.id].name : pk.id);
+  if(pk.kind === "channel") return (P[pk.id] ? P[pk.id].name : pk.id)+" ("+pk.ch+")";
+  if(pk.kind === "macro"){ const m = modById(pk.id); return m ? m.name : pk.id; }
+  return k.slice(1).toUpperCase();
+}
+/* the keys a parameter row stands for, on the channel being edited */
+function perfKeysFor(p){
+  if(p.master) return ["M:"+p.id];
+  return linkChans ? CHANNELS.map(ch=>ch+":"+p.id) : [activeChan+":"+p.id];
+}
+function perfTakeMoves(k){ return perfRec.data.some((f,i)=>i > 0 && (k in f.v)); }
+function perfClearKey(k){
+  pushHistory();
+  const cur = perfFlat()[k];
+  perfRec.data = BI.takeClearKey(perfRec.data, k, cur);
+  perfChanged();
+}
+function perfRestoreKey(k){
+  if(!perfRec.orig) return false;
+  pushHistory();
+  perfRec.data = BI.takeRestoreKey(perfRec.data, perfRec.orig, k);
+  perfChanged();
+  if(perfRec.mode === "play"){ const s = BI.takeSample(perfIndex(), perfRec.t); if(k in s.v) perfApply(k, s.v[k]); }
+  return true;
+}
+/* ---- the passage loop and the marks ---- */
+function perfSetIn(){ const b = perfRec.range ? perfRec.range[1] : perfRec.len; perfRec.range = [Math.min(perfRec.t, b), b]; perfChanged(); refreshPerfUI(); }
+function perfSetOut(){ const a = perfRec.range ? perfRec.range[0] : 0; perfRec.range = [a, Math.max(perfRec.t, a + 1/PERF_HZ)]; perfChanged(); refreshPerfUI(); }
+function perfClearRange(){ perfRec.range = null; perfChanged(); refreshPerfUI(); }
+/* ---- the soundtrack a take was made against ---- */
+function perfAudioSync(on){
+  if(typeof audioFileEl === "undefined" || !audioFileEl || !audioFileEl.src) return;
+  const a = perfRec.audio;
+  if(!a) return;
+  try{
+    if(!on){ audioFileEl.pause(); return; }
+    const want = (a.offset || 0) + perfRec.t;
+    if(Math.abs(audioFileEl.currentTime - want) > 0.08) audioFileEl.currentTime = Math.max(0, want);
+    if(perfRec.mode === "play" && audioFileEl.paused && !offline) audioFileEl.play().catch(()=>{});
+  }catch(e){}
+}
+/* where a take wants a channel's clip to be at take time t (offline render) */
+function perfVideoTime(ch, t){
+  const at = perfSrcAt[ch];
+  if(!at || at.spec.kind !== "file" || at.spec.still) return null;
+  return (at.spec.in || 0) + (t - at.t)*(at.spec.speed || 1);
+}
 function updatePerf(dt){
   if(perfRec.mode === "off") return;
   perfRec.t += dt;
@@ -12008,45 +13372,96 @@ function updatePerf(dt){
     perfRec.acc += dt;
     if(perfRec.acc < 1/PERF_HZ) return;
     perfRec.acc = 0;
-    const now = perfFlat(), d = {};
-    let n = 0;
-    for(const k in now) if(now[k] !== perfLast[k]){ d[k] = now[k]; perfLast[k] = now[k]; n++; }
-    if(n) perfRec.data.push({t:perfRec.t, v:d});
+    const now = perfFlat(), d = BI.takeDiff(perfLast, now);
+    const fr = {t:perfRec.t, v:d || {}};
+    perfNoteSources(fr);
+    if(d) for(const k in d) perfLast[k] = d[k];
+    if(d || fr.src) perfRec.data.push(fr);
     perfRec.len = perfRec.t;
     if(perfRec.t > 900) perfStop();     /* fifteen minutes is plenty */
   } else {
-    while(perfRec.cursor < perfRec.data.length && perfRec.data[perfRec.cursor].t <= perfRec.t){
+    /* anything moved since the take last wrote it was moved by a hand */
+    perfRec.acc += dt;
+    if(perfLast && perfRec.acc >= 1/PERF_HZ){
+      perfRec.acc = 0;
+      const now = perfFlat();
+      const d = BI.takeDiff(perfLast, now);
+      if(d) for(const k in d){
+        if(!perfRec.held.has(k)) perfTakeOver(k);
+        perfLast[k] = d[k];
+      }
+      if(perfRec.dub) for(const k of perfRec.held){
+        const pts = perfRec.dubPts.get(k);
+        if(pts) pts.push([perfRec.t, now[k]]);
+      }
+    }
+    const end = (perfRec.range && perfRec.loop) ? perfRec.range[1] : perfRec.len;
+    while(perfRec.cursor < perfRec.data.length && perfRec.data[perfRec.cursor].t <= Math.min(perfRec.t, end)){
       const f = perfRec.data[perfRec.cursor++];
-      for(const k in f.v) perfApply(k, f.v[k]);
+      for(const k in f.v){
+        if(perfRec.held.has(k)) continue;
+        perfApply(k, f.v[k]);
+        if(perfLast) perfLast[k] = f.v[k];
+      }
+      perfFrameExtras(f);
     }
-    if(perfRec.cursor >= perfRec.data.length && perfRec.t >= perfRec.len){
+    if(perfRec.t >= end && (perfRec.cursor >= perfRec.data.length || perfRec.range)){
       if(perfRec.loop){
-        perfRec.t = 0; perfRec.cursor = 0;
-        const f0 = perfRec.data[0];
-        for(const k in f0.v) perfApply(k, f0.v[k]);
-      } else { perfRec.mode = "off"; }
+        /* an overdub that runs over the loop point is written at the end of
+           the passage, and carries on recording from its start */
+        if(perfRec.dub) for(const k of [...perfRec.held]){
+          const pts = perfRec.dubPts.get(k);
+          if(pts && pts.length){
+            perfRec.data = BI.takeOverdub(perfRec.data, k, pts, perfRec.dubFrom.get(k), end);
+            perfChanged();
+          }
+          perfRec.dubPts.set(k, []);
+          perfRec.dubFrom.set(k, perfRec.range ? perfRec.range[0] : 0);
+        }
+        perfSeek(perfRec.range ? perfRec.range[0] : 0);
+      } else { perfStop(); }
     }
+    if(!offline && (frameNo % 24) === 0) perfAudioSync(true);
     refreshUIThrottled();
   }
   refreshPerfUI();
 }
 let uiThrottle = 0;
-function refreshUIThrottled(){
-  if(++uiThrottle % 6) return;
+function refreshUIThrottled(now){
+  if(!now && ++uiThrottle % 6) return;
   refreshUI();
 }
+function perfFmt(t){ return isFinite(t) ? t.toFixed(1) : "0.0"; }
 function refreshPerfUI(){
   const st = document.getElementById("perfState");
   if(!st) return;
   const m = perfRec.mode;
-  st.textContent = (m==="off" ? (perfRec.len ? "TAKE "+perfRec.len.toFixed(1)+"s" : "NO TAKE")
-                  : m==="rec" ? "REC "+perfRec.t.toFixed(1)+"s"
-                  : "PLAY "+perfRec.t.toFixed(1)+" / "+perfRec.len.toFixed(1)+"s");
+  const r = perfRec.range;
+  st.textContent = (m==="off" ? (perfRec.len ? "TAKE "+perfFmt(perfRec.len)+"s" : "NO TAKE")
+                  : m==="rec" ? "REC "+perfFmt(perfRec.t)+"s"
+                  : "PLAY "+perfFmt(perfRec.t)+" / "+perfFmt(perfRec.len)+"s")
+                  + (r ? "  ·  LOOP "+perfFmt(r[0])+"–"+perfFmt(r[1]) : "")
+                  + (perfRec.held.size ? "  ·  "+perfRec.held.size+" HELD" : "");
   const rb = document.getElementById("perfRecBtn"), pb = document.getElementById("perfPlayBtn"),
-        lb = document.getElementById("perfLoopBtn");
+        lb = document.getElementById("perfLoopBtn"), db = document.getElementById("perfDubBtn"),
+        hb = document.getElementById("perfRelBtn");
   if(rb) rb.classList.toggle("rec-on", m==="rec");
   if(pb) pb.classList.toggle("on", m==="play");
   if(lb) lb.classList.toggle("on", perfRec.loop);
+  if(db) db.classList.toggle("rec-on", perfRec.dub);
+  if(hb) hb.disabled = !perfRec.held.size;
+  const sc = document.getElementById("perfScrub");
+  if(sc && !sc.matches(":active")){ sc.max = Math.max(0.01, perfRec.len); sc.value = perfRec.t; }
+}
+/* a held control is marked on its row, so you can see which ones are yours */
+function refreshHeldUI(){
+  for(const id in uiRefs){
+    const r = uiRefs[id]; if(!r || !r.row) continue;
+    const p = P[id];
+    const keys = p ? perfKeysFor(p) : [];
+    r.row.classList.toggle("held", keys.some(k=>perfRec.held.has(k)));
+  }
+  refreshPerfUI();
 }
 
 /* Crash and reload insurance. A tab crash, an accidental refresh or a laptop
@@ -12062,10 +13477,11 @@ function writeAutosave(){
      added: one stringify every seven seconds is nothing next to what the
      render loop is doing. */
   try{
-    const st = captureState();
-    st.snapSlots = snapSlots;
-    st.snapGlide = snapGlide;
-    const body = JSON.stringify(st);
+    /* the same patch SAVE writes. A take goes in while it is small enough
+       for the browser's storage; a long one is left to SAVE. */
+    let st = serializePatch({orig:false});
+    let body = JSON.stringify(st);
+    if(body.length > 2.5e6 && st.perfTake){ st = serializePatch({take:false}); body = JSON.stringify(st); }
     if(body === autosaveLastJson) return;
     autosaveLastJson = body;
     localStorage.setItem("bendr.autosave", '{"t":' + Date.now() + ',"st":' + body + '}');
@@ -12157,12 +13573,36 @@ window.addEventListener("dragover", e=>{
   e.preventDefault(); dropHint.classList.add("show");
 });
 window.addEventListener("dragleave", e=>{ if(e.relatedTarget===null) dropHint.classList.remove("show"); });
-window.addEventListener("drop", e=>{
+/* Several files at once: a patch and the footage it uses, a folder's worth of
+   clips, or the files a loaded patch is waiting for. A patch loads first; then
+   anything the patch (or an earlier one) is missing is matched by content and
+   relinked; whatever is left goes onto the channels in order, starting with
+   the one being edited. One file on its own does exactly what it always did. */
+window.addEventListener("drop", async e=>{
   dropHint.classList.remove("show");
   if(!isFileDrag(e)) return;
   e.preventDefault();
-  const f = e.dataTransfer.files[0];
-  if(f) handleFile(f, activeChan);
+  const files = [...e.dataTransfer.files];
+  if(!files.length) return;
+  if(files.length === 1 && !mediaMissing().length){ handleFile(files[0], activeChan); return; }
+  const patches = files.filter(f=>/\.json$/i.test(f.name));
+  let rest = files.filter(f=>!/\.json$/i.test(f.name));
+  if(patches.length) await loadStateFile(patches[0]);
+  if(mediaMissing().length && rest.length){
+    const got = await mediaRelink(rest);
+    rest = rest.filter(f=>!got.some(g=>g.file === f));
+    if(got.length) toast("Relinked "+got.length+" file"+(got.length===1?"":"s")
+      + (mediaMissing().length ? "  \u00b7  still missing "+mediaMissing().length : ""), !!mediaMissing().length);
+  }
+  if(patches.length && !rest.length) return;
+  let i = CHANNELS.indexOf(activeChan);
+  for(const f of rest.slice(0, CHANNELS.length)){
+    handleFile(f, CHANNELS[i % CHANNELS.length], {quiet: rest.length > 1});
+    i++;
+  }
+  if(rest.length > 1) toast(Math.min(rest.length, 4)+" files onto "+CHANNELS.slice(0).concat(CHANNELS).slice(CHANNELS.indexOf(activeChan), CHANNELS.indexOf(activeChan)+Math.min(rest.length,4)).join(" ")
+    + (rest.length > 4 ? "  \u00b7  the other "+(rest.length-4)+" are in the media bin" : ""));
+  for(const f of rest.slice(CHANNELS.length)) mediaEnsure(f);
 });
 
 
@@ -12407,6 +13847,42 @@ function moshDraw(){
   draw();
   gl.disable(gl.BLEND);
   gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
+}
+function refreshMarksUI(){
+  const mk = document.getElementById("perfMarks");
+  if(!mk) return;
+  mk.innerHTML = "";
+  const o0 = document.createElement("option"); o0.value = ""; o0.textContent = perfRec.marks.length ? "JUMP TO MARK…" : "NO MARKS"; mk.appendChild(o0);
+  perfRec.marks.forEach((m,i)=>{
+    const o = document.createElement("option"); o.value = i;
+    o.textContent = perfFmt(m.t)+"s  "+String(m.name || ("MARK "+(i+1))).toUpperCase().slice(0,40);
+    mk.appendChild(o);
+  });
+}
+
+/* Everything that carries on from frame to frame, back to the start: the
+   modulators' phases, the beat clock, content analysis, every buffer the
+   picture feeds back through, and the frame counter. A take rendered after
+   this, with the same seed, is the same file every time. */
+function engineReset(){
+  beatPhase = 0; beatCount = 0;
+  chaosState.cur = 0; chaosState.target = 0; chaosState.timer = 0;
+  spikeV = 0;
+  for(const m of mods){
+    if(m.type === "lfo"){ m.phase = 0; m.snh = 0; m.lastPh = 0; m.d = 0; }
+    else if(m.type === "env"){ m.level = 0; m.stage = "d"; m.prevGate = false; m.gate = false; m.avg = 0; m.beat = 0; }
+  }
+  if(typeof modVal !== "undefined") for(const k in modVal) modVal[k] = 0;
+  anaPrev.fill(0); anaWasOn = false;
+  if(typeof mdAvg !== "undefined") mdAvg = 0.02;
+  if(typeof motionPeak !== "undefined") motionPeak = 0.05;
+  if(typeof cutV !== "undefined") cutV = 0;
+  flushBuffers();
+  for(const ch of CHANNELS){ flushChannelState(ch); SRC[ch].patClock = 0; }
+  if(typeof fieldPrev !== "undefined" && fieldPrev) clearRT(fieldPrev);
+  if(typeof fieldOut !== "undefined" && fieldOut) clearRT(fieldOut);
+  gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+  frameNo = 0; gradeHuePhase = 0;
 }
 /* ---------------- physical sync model (CPU-side PLL simulation) ----------------
    Real sync corruption isn't random rectangles: it's a phase-locked loop losing
@@ -12992,7 +14468,7 @@ function renderChannel(ch, now, dt){
   gl.uniform1f(U(progFB,"u_time"), now);
   gl.uniform1f(U(progFB,"u_fbMode"), fbTrailMode?1:0);
   gl.uniform1f(U(progFB,"u_keyMode"), keyChroma?1:0);
-  gl.uniform1f(U(progFB,"u_edgeMode"), edgeMode);
+  gl.uniform1f(U(progFB,"u_edgeMode"), guardEdgeFor(ch));
   gl.uniform1f(U(progFB,"u_fbWrap"), fbWrap);
   gl.uniform1f(U(progFB,"u_fbMirror"), fbMirror);
   gl.uniform1f(U(progFB,"u_fbBlend"), fbBlend);
@@ -13343,6 +14819,9 @@ function renderFrame(now, dt){
     }
   }
 
+  /* the grade goes over everything, after everything that reads the frame
+     back has read it, so it never feeds back into the picture */
+  gradePass(dt);
   frameEnd(now, dt);
 }
 /* ---------------- the deck's on-screen display ----------------
@@ -13811,6 +15290,421 @@ function frame(){
   doTick();
 }
 
+/* ---------------- GRADE and FRAME GUARD ----------------
+   The last two things that happen to the picture.
+
+   GRADE is a colour grade over the finished frame. It runs after the display
+   pass, the codec round trip and the phosphor and rescan stores have all read
+   the frame, so nothing downstream of it feeds back: a grade never compounds
+   through a loop. Its controls are ordinary parameters (they modulate, record,
+   learn, snapshot, morph and render offline like any other) and the maths that
+   turns them into shader uniforms lives in BENDR_INTERCHANGE, so any app that
+   grades a picture the BENDR way computes exactly the same numbers. At its
+   defaults the grade is neutral and draws nothing at all, so a patch that never
+   touches it looks exactly as it did before GRADE existed.
+
+   FRAME GUARD keeps the picture a full-frame rectangle while everything inside
+   it carries on. It is a set of switches rather than sliders, because the
+   question it answers ("may the frame leave its edges?") is a yes or a no, and
+   it works on the values AFTER modulation, bends and morph, so nothing can
+   bring the edges back. Each channel can follow the master setting or carry
+   its own. FREE, the default, changes nothing. */
+
+let gradePalette = [];                 /* hex strings, at most 32 */
+let gradeHuePhase = 0;                 /* the HUE CYCLE's running turn */
+let frameGuard = BI.guardDefault("free");
+const frameGuardCh = {};               /* ch -> its own settings; absent follows the master */
+const GRADE_PAL_MAX = 32;
+
+/* a few palettes to start from; anything can be edited swatch by swatch */
+const GRADE_PALETTES = [
+  ["8-COLOUR HOME MICRO", ["#000000","#0000d7","#d70000","#d700d7","#00d700","#00d7d7","#d7d700","#d7d7d7"]],
+  ["4-TONE GREEN LCD", ["#0f380f","#306230","#8bac0f","#9bbc0f"]],
+  ["CYAN MAGENTA DUO", ["#000000","#55ffff","#ff55ff","#ffffff"]],
+  ["AMBER TERMINAL", ["#120800","#5a2a00","#c46a00","#ffb000"]],
+  ["SEPIA PRINT", ["#1b120b","#4a3424","#8a6a4a","#d8c3a0","#f4ead8"]],
+  ["SODIUM NIGHT", ["#05040a","#2a1a3a","#8a3a1a","#e07a1a","#ffd27a"]],
+  ["RISO PINK BLUE", ["#1a1a3a","#0078bf","#ff48b0","#f4f0e6"]],
+  ["THERMAL", ["#000010","#3a0a6a","#b0105a","#f05a10","#ffd030","#ffffe0"]]
+];
+
+function guardFor(ch){ return frameGuardCh[ch] || frameGuard; }
+function guardActive(){
+  if(frameGuard.mode !== "free") return true;
+  for(const ch of CHANNELS) if(frameGuardCh[ch] && frameGuardCh[ch].mode !== "free") return true;
+  return false;
+}
+/* the frame stage's edge mode for a channel: its own EDGE switch while the
+   guard is FREE, the guard's EDGE FILL otherwise */
+function guardEdgeFor(ch){
+  if(secBypass.guard) return edgeMode;
+  const s = guardFor(ch);
+  return s.mode === "free" ? edgeMode : BI.guardEdgeMode(s);
+}
+const GUARD_CH_IDS = (()=>{
+  const ids = new Set(["srcRot","srcZoom","srcX","srcY","shake"]);
+  for(const f of BI.GUARD_FEATURES) if(f.ch) for(const k in f.ch) ids.add(k);
+  return [...ids].filter(id=>P[id] && !P[id].master);
+})();
+const GUARD_M_IDS = (()=>{
+  const ids = new Set(["lensDist"]);
+  for(const f of BI.GUARD_FEATURES) if(f.m) for(const k in f.m) ids.add(k);
+  return [...ids].filter(id=>P[id] && P[id].master);
+})();
+function guardLim(id, v){ const p = P[id]; return p ? Math.min(p.max, Math.max(p.min, v)) : v; }
+/* called at the very end of applyParams, on the current values */
+function guardApplyParams(){
+  if(!guardActive()) return;
+  const rAsp = procW/procH;
+  for(const ch of CHANNELS){
+    const s = guardFor(ch);
+    if(s.mode === "free") continue;
+    const cc = chanCur[ch], before = {};
+    for(const id of GUARD_CH_IDS) before[id] = cc[id];
+    const S = SRC[ch];
+    const asp = (S && S.aspect > 0) ? S.aspect/rAsp : 1;
+    BI.guardChannel(cc, s, asp, guardLim);
+    for(const id of GUARD_CH_IDS) if(cc[id] !== before[id]) curTouched.add(ch+":"+id);
+  }
+  if(frameGuard.mode !== "free"){
+    const before = {};
+    for(const id of GUARD_M_IDS) before[id] = mCur[id];
+    BI.guardMaster(mCur, frameGuard);
+    for(const id of GUARD_M_IDS) if(mCur[id] !== before[id]) curTouched.add("M:"+id);
+  }
+}
+
+/* ---- the grade pass ---- */
+const FS_GRADE = COMMON +
+"uniform sampler2D u_src;\n" +
+"uniform float u_exposure,u_black,u_white,u_contrast,u_bright,u_gamma,u_sat,u_vib,u_hue;\n" +
+"uniform vec3 u_gain,u_spot;\n" +
+"uniform float u_swap,u_swapAmt,u_iso,u_isoAmt,u_falseCol,u_thresh,u_gradMap;\n" +
+"uniform float u_palMethod,u_palAmt,u_palSmooth,u_ditherKind,u_ditherAmt,u_palN;\n" +
+"uniform vec3 u_pal[32];\n" +
+"float bayer(vec2 p, float k){\n" +
+"  vec2 a=mod(floor(p),2.0), b=mod(floor(p*0.5),2.0), c=mod(floor(p*0.25),2.0);\n" +
+"  if(k<0.5) return (2.0*a.x+3.0*a.y-4.0*a.x*a.y+0.5)/4.0;\n" +
+"  float v4=(2.0*a.x+3.0*a.y-4.0*a.x*a.y)*4.0+(2.0*b.x+3.0*b.y-4.0*b.x*b.y);\n" +
+"  if(k<1.5) return (v4+0.5)/16.0;\n" +
+"  float v8=v4*4.0+(2.0*c.x+3.0*c.y-4.0*c.x*c.y);\n" +
+"  if(k<2.5) return (v8+0.5)/64.0;\n" +
+"  return h21(floor(p)*0.0137+0.31);\n" +
+"}\n" +
+"vec3 palAt(int i){ return u_pal[clamp(i,0,31)]; }\n" +
+"vec3 nearestPal(vec3 c){\n" +
+"  vec3 best=palAt(0); float bd=1e9;\n" +
+"  for(int i=0;i<32;i++){ if(float(i)>=u_palN) break; vec3 d=c-u_pal[i]; d*=vec3(0.30,0.59,0.11)*3.0+0.2; float e=dot(d,d); if(e<bd){bd=e;best=u_pal[i];} }\n" +
+"  return best;\n" +
+"}\n" +
+"vec3 gradPal(float y, float smooth_){\n" +
+"  float p=clamp(y,0.0,1.0)*(u_palN-1.0); float n0=floor(p); float fr=p-n0;\n" +
+"  if(smooth_<0.5) fr=step(0.5,fr);\n" +
+"  return mix(palAt(int(n0)), palAt(int(min(n0+1.0,u_palN-1.0))), fr);\n" +
+"}\n" +
+"vec3 heat(float y){ return clamp(vec3(1.5-abs(4.0*y-3.0), 1.5-abs(4.0*y-2.0), 1.5-abs(4.0*y-1.0)),0.0,1.0); }\n" +
+"vec3 swapc(vec3 c, float m){\n" +
+"  if(m<0.5) return c; if(m<1.5) return c.rbg; if(m<2.5) return c.grb; if(m<3.5) return c.gbr; if(m<4.5) return c.brg; return c.bgr;\n" +
+"}\n" +
+"void main(){\n" +
+"  vec2 uv=gl_FragCoord.xy/u_res;\n" +
+"  vec3 c=texture(u_src,uv).rgb;\n" +
+"  c*=exp2(u_exposure)*u_gain;\n" +
+"  c=(c-u_black)/max(1e-3,u_white-u_black);\n" +
+"  c=(c-0.5)*u_contrast+0.5+u_bright;\n" +
+"  c=pow(max(c,0.0),vec3(1.0/max(0.05,u_gamma)));\n" +
+"  vec3 y=rgb2yiq(c);\n" +
+"  float a=u_hue*6.2831853; float ca=cos(a), sa=sin(a);\n" +
+"  y.yz=vec2(y.y*ca-y.z*sa, y.y*sa+y.z*ca);\n" +
+"  float chromaN=min(1.0,length(y.yz)/0.5);\n" +
+"  y.yz*=u_sat*(1.0+u_vib*(1.0-chromaN));\n" +
+"  c=clamp(yiq2rgb(y),0.0,1.0);\n" +
+"  if(u_swapAmt>0.0) c=mix(c,swapc(c,u_swap),clamp(u_swapAmt,0.0,1.0));\n" +
+"  if(u_isoAmt>0.0){ float v=u_iso<0.5?c.r:(u_iso<1.5?c.g:c.b); vec3 iso=u_iso<0.5?vec3(v,0.0,0.0):(u_iso<1.5?vec3(0.0,v,0.0):vec3(0.0,0.0,v)); c=mix(c,iso,clamp(u_isoAmt,0.0,1.0)); }\n" +
+"  float L=dot(c,vec3(0.299,0.587,0.114));\n" +
+"  if(u_falseCol>0.0) c=mix(c,heat(L),u_falseCol);\n" +
+"  if(u_gradMap>0.0){ vec3 g = u_palN>1.5 ? gradPal(L,1.0) : mix(vec3(0.0), u_spot, smoothstep(0.0,1.0,L)) + vec3(smoothstep(0.75,1.0,L)); c=mix(c,g,u_gradMap); }\n" +
+"  float dth = u_ditherAmt>0.0 ? (bayer(gl_FragCoord.xy, u_ditherKind)-0.5)*u_ditherAmt : 0.0;\n" +
+"  if(u_thresh>0.0){ L=dot(c,vec3(0.299,0.587,0.114)); vec3 t = (L+dth*0.5)>0.5 ? u_spot : vec3(0.0); c=mix(c,t,u_thresh); }\n" +
+"  if(u_palN>0.5 && u_palAmt>0.0){\n" +
+"    L=dot(c,vec3(0.299,0.587,0.114));\n" +
+"    vec3 p;\n" +
+"    if(u_palMethod<1.5){ vec3 n=nearestPal(c); vec3 ny=rgb2yiq(n), cy=rgb2yiq(c); p=yiq2rgb(vec3(cy.x, mix(cy.yz, ny.yz, 0.85))); }\n" +
+"    else if(u_palMethod<2.5){ p=gradPal(L, u_palSmooth); }\n" +
+"    else if(u_palMethod<3.5){ p=nearestPal(c); }\n" +
+"    else if(u_palMethod<4.5){ p=nearestPal(clamp(c+vec3(dth==0.0?(bayer(gl_FragCoord.xy,u_ditherKind)-0.5)*0.35:dth*0.35),0.0,1.0)); }\n" +
+"    else { vec3 avg=vec3(0.0); for(int i=0;i<32;i++){ if(float(i)>=u_palN) break; avg+=u_pal[i]; } avg/=max(1.0,u_palN); p=clamp(L*avg/max(0.15,dot(avg,vec3(0.299,0.587,0.114))),0.0,1.0); }\n" +
+"    c=mix(c,clamp(p,0.0,1.0),u_palAmt);\n" +
+"  } else if(u_ditherAmt>0.0){ c=floor(c*4.0+0.5+dth*1.0)/4.0; }\n" +
+"  O=vec4(clamp(c,0.0,1.0),1.0);\n" +
+"}\n";
+const progGRADE = makeProg(FS_GRADE);
+let gradeTex = null, gradeW = 0, gradeH = 0;
+const gradePalBuf = new Float32Array(96);
+/* the uniforms this frame, or null for none: the shared maths, on the
+   current (modulated, recorded, morphed) values */
+function gradeNow(){
+  return BI.gradeUniforms(id=>mCur[id], gradePalette, gradeHuePhase);
+}
+function gradeAdvance(dt){
+  const cyc = mCur.gradeCycle || 0;
+  if(cyc === 0) return;
+  /* turns per eight bars, which is thirty-two beats */
+  gradeHuePhase += dt*cyc*Math.max(0, Math.min(1, mCur.gradeMix))*(bpm/60)/32;
+  gradeHuePhase -= Math.floor(gradeHuePhase);
+}
+let gradeLast = null;
+function gradePass(dt){
+  gradeAdvance(dt);
+  const f = gradeNow();
+  gradeLast = f;
+  if(!f || ctxLost) return;
+  const w = canvas.width, h = canvas.height;
+  gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+  gl.activeTexture(gl.TEXTURE0);
+  if(!gradeTex || gradeW !== w || gradeH !== h){
+    if(gradeTex) gl.deleteTexture(gradeTex);
+    gradeTex = gl.createTexture();
+    gl.bindTexture(gl.TEXTURE_2D, gradeTex);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGB, w, h, 0, gl.RGB, gl.UNSIGNED_BYTE, null);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+    gradeW = w; gradeH = h;
+  } else gl.bindTexture(gl.TEXTURE_2D, gradeTex);
+  gl.copyTexSubImage2D(gl.TEXTURE_2D, 0, 0, 0, 0, 0, w, h);
+  const blend = gl.isEnabled(gl.BLEND);
+  if(blend) gl.disable(gl.BLEND);
+  gl.viewport(0, 0, w, h);
+  const pr = progGRADE;
+  gl.useProgram(pr.prog);
+  gl.uniform2f(U(pr,"u_res"), w, h);
+  gl.uniform1i(U(pr,"u_src"), 0);
+  gl.uniform1f(U(pr,"u_exposure"), f.exposure); gl.uniform3f(U(pr,"u_gain"), f.gain[0], f.gain[1], f.gain[2]);
+  gl.uniform1f(U(pr,"u_black"), f.black); gl.uniform1f(U(pr,"u_white"), f.white);
+  gl.uniform1f(U(pr,"u_contrast"), f.contrast); gl.uniform1f(U(pr,"u_bright"), f.bright); gl.uniform1f(U(pr,"u_gamma"), f.gamma);
+  gl.uniform1f(U(pr,"u_sat"), f.sat); gl.uniform1f(U(pr,"u_vib"), f.vib); gl.uniform1f(U(pr,"u_hue"), f.hue);
+  gl.uniform1f(U(pr,"u_swap"), f.swap); gl.uniform1f(U(pr,"u_swapAmt"), f.swapAmt);
+  gl.uniform1f(U(pr,"u_iso"), f.iso); gl.uniform1f(U(pr,"u_isoAmt"), f.isoAmt);
+  gl.uniform1f(U(pr,"u_falseCol"), f.falseCol); gl.uniform1f(U(pr,"u_thresh"), f.thresh);
+  gl.uniform3f(U(pr,"u_spot"), f.spot[0], f.spot[1], f.spot[2]);
+  gl.uniform1f(U(pr,"u_gradMap"), f.gradMap);
+  gl.uniform1f(U(pr,"u_palMethod"), f.palMethod); gl.uniform1f(U(pr,"u_palAmt"), f.palAmt); gl.uniform1f(U(pr,"u_palSmooth"), f.palSmooth);
+  gl.uniform1f(U(pr,"u_ditherKind"), f.ditherKind); gl.uniform1f(U(pr,"u_ditherAmt"), f.ditherAmt);
+  gl.uniform1f(U(pr,"u_palN"), f.palN);
+  gradePalBuf.fill(0);
+  for(let i=0;i<Math.min(96, f.pal.length);i++) gradePalBuf[i] = f.pal[i];
+  gl.uniform3fv(U(pr,"u_pal[0]"), gradePalBuf);
+  draw();
+  if(blend) gl.enable(gl.BLEND);
+}
+
+/* ---- state helpers for save, snapshots and takes ---- */
+function gradeGuardState(){
+  const ch = {};
+  for(const c of CHANNELS) if(frameGuardCh[c]) ch[c] = BI.clone(frameGuardCh[c]);
+  return {gradePalette: gradePalette.slice(), frameGuard: Object.assign(BI.clone(frameGuard), Object.keys(ch).length ? {chan: ch} : {})};
+}
+function setGradePalette(list){
+  gradePalette = BI.paletteFrom(list || []).map(h=>h.length === 4 ? "#"+h[1]+h[1]+h[2]+h[2]+h[3]+h[3] : h).slice(0, GRADE_PAL_MAX);
+  refreshGradeUI();
+}
+function setFrameGuard(s){
+  const n = BI.guardNormalize(s);
+  frameGuard = n;
+  for(const c of CHANNELS) delete frameGuardCh[c];
+  if(s && s.chan) for(const c of CHANNELS) if(s.chan[c]) frameGuardCh[c] = BI.guardNormalize(s.chan[c]);
+  refreshGuardUI();
+}
+function setFrameGuardChannel(ch, s){
+  if(!s) delete frameGuardCh[ch];
+  else frameGuardCh[ch] = BI.guardNormalize(s);
+  refreshGuardUI();
+}
+function resetGradeGuard(){
+  gradePalette = []; gradeHuePhase = 0;
+  frameGuard = BI.guardDefault("free");
+  for(const c of CHANNELS) delete frameGuardCh[c];
+  refreshGradeUI(); refreshGuardUI();
+}
+function applyGradeGuardState(st){
+  if(!st) return;
+  if(st.gradePalette !== undefined) setGradePalette(st.gradePalette);
+  if(st.frameGuard !== undefined) setFrameGuard(st.frameGuard);
+}
+
+/* A GRADE roll that looks like a grade: corrections near neutral, one or two
+   creative processes, and a palette now and then. A uniform roll of every row
+   gives exposure at +4 stops and white level at a quarter, which is not a
+   look, it is a fault. */
+function rollGrade(){
+  const r = Math.random, pick = a=>a[Math.floor(r()*a.length)];
+  const v = {};
+  for(const id in BI.GRADE_NEUTRAL) v[id] = BI.GRADE_NEUTRAL[id];
+  v.gradeExposure = (r()*2-1)*0.5;
+  v.gradeBlack = (r()*2-1)*0.06;
+  v.gradeWhite = 1 + (r()*2-1)*0.12;
+  v.gradeContrast = 0.85 + r()*0.6;
+  v.gradeGamma = 0.8 + r()*0.45;
+  v.gradeSat = r() < 0.15 ? r()*0.3 : 0.6 + r()*1.1;
+  v.gradeVib = (r()*2-1)*0.5;
+  v.gradeWarmth = (r()*2-1)*0.45;
+  v.gradeTint = (r()*2-1)*0.25;
+  if(r() < 0.35) v.gradeHue = (r()*2-1)*0.5;
+  const creative = Math.floor(r()*3);
+  const procs = ["swap","iso","false","thresh","grad","pal","dither"];
+  for(let i=0;i<creative;i++){
+    const p = pick(procs);
+    if(p === "swap"){ v.gradeSwapOrder = 1 + Math.floor(r()*5); v.gradeSwap = 0.4 + r()*0.6; }
+    if(p === "iso"){ v.gradeIsoCh = Math.floor(r()*3); v.gradeIso = 0.3 + r()*0.7; }
+    if(p === "false") v.gradeFalse = 0.3 + r()*0.7;
+    if(p === "thresh"){ v.gradeThresh = 0.5 + r()*0.5; v.gradeSpot = r(); }
+    if(p === "grad"){ v.gradeGradMap = 0.4 + r()*0.6; v.gradeSpot = r(); }
+    if(p === "pal"){ v.gradePal = 0.4 + r()*0.6; v.gradePalMethod = 1 + Math.floor(r()*5); v.gradePalSmooth = r() < 0.5 ? 0 : 1;
+      if(!gradePalette.length) setGradePalette(pick(GRADE_PALETTES)[1]); }
+    if(p === "dither"){ v.gradeDither = 0.3 + r()*0.7; v.gradeDitherKind = Math.floor(r()*4); }
+  }
+  for(const id in v) if(P[id]){
+    v[id] = Math.min(P[id].max, Math.max(P[id].min, v[id]));
+    mBase[id] = v[id]; morphOverride.add("M:"+id);
+  }
+}
+
+/* ---- panel ---- */
+let gradeUI = null, guardUI = null, guardScope = "M";
+function gradeExtras(d){
+  const box = document.createElement("div"); box.className = "gradepal";
+  const head = document.createElement("div"); head.className = "trow";
+  const sel = document.createElement("select"); sel.id = "selGradePal";
+  attachTip(sel, "PALETTE", "The colours PALETTE, RESTRICT and GRADIENT MAP work with. Pick a starting palette here and then edit it swatch by swatch: click a swatch to change it, right-click to take it out.",
+    "An empty palette restricts to an eight-colour home computer set and maps to a duotone on the SPOT HUE.");
+  const o0 = document.createElement("option"); o0.value = ""; o0.textContent = "PALETTE…"; sel.appendChild(o0);
+  GRADE_PALETTES.forEach((p,i)=>{ const o = document.createElement("option"); o.value = i; o.textContent = p[0]; sel.appendChild(o); });
+  sel.onchange = ()=>{
+    if(sel.value === "") return;
+    pushHistory(); setGradePalette(GRADE_PALETTES[+sel.value][1]); sel.value = "";
+  };
+  const add = document.createElement("button"); add.textContent = "+ COLOUR";
+  attachTip(add, "ADD A COLOUR", "Adds a swatch to the palette (up to "+GRADE_PAL_MAX+").");
+  add.onclick = ()=>{
+    if(gradePalette.length >= GRADE_PAL_MAX) return;
+    pushHistory(); setGradePalette(gradePalette.concat([gradePalette.length ? gradePalette[gradePalette.length-1] : "#808080"]));
+  };
+  const clr = document.createElement("button"); clr.textContent = "CLEAR";
+  attachTip(clr, "CLEAR PALETTE", "Empties the palette. The palette controls fall back to their built-in colours.");
+  clr.onclick = ()=>{ pushHistory(); setGradePalette([]); };
+  head.appendChild(sel); head.appendChild(add); head.appendChild(clr);
+  const sw = document.createElement("div"); sw.className = "palsw";
+  box.appendChild(head); box.appendChild(sw);
+  d.appendChild(box);
+  gradeUI = {sw};
+  refreshGradeUI();
+}
+function refreshGradeUI(){
+  if(!gradeUI) return;
+  const sw = gradeUI.sw;
+  sw.innerHTML = "";
+  if(!gradePalette.length){
+    const e = document.createElement("span"); e.className = "paldim"; e.textContent = "NO PALETTE";
+    sw.appendChild(e);
+  }
+  gradePalette.forEach((hex, i)=>{
+    const s = document.createElement("input"); s.type = "color"; s.value = hex; s.className = "palcell";
+    s.title = hex + " · right-click to remove";
+    s.addEventListener("pointerdown", ()=>pushHistory());
+    s.oninput = ()=>{ gradePalette[i] = s.value; };
+    s.oncontextmenu = e=>{ e.preventDefault(); pushHistory(); const n = gradePalette.slice(); n.splice(i,1); setGradePalette(n); };
+    sw.appendChild(s);
+  });
+}
+function guardExtras(d){
+  const box = document.createElement("div"); box.className = "guardbox";
+  const r1 = document.createElement("div"); r1.className = "trow";
+  const scope = document.createElement("select"); scope.id = "selGuardScope";
+  attachTip(scope, "WHICH FRAME", "The guard for the master output and every channel that follows it, or one channel's own setting.",
+    "A channel set to FOLLOW takes the master's guard. A channel with its own guard keeps it whatever the master does.");
+  [["M","ALL CHANNELS"]].concat(CHANNELS.map(c=>[c,"CHANNEL "+c])).forEach(([v,t])=>{
+    const o = document.createElement("option"); o.value = v; o.textContent = t; scope.appendChild(o);
+  });
+  scope.value = guardScope;
+  scope.onchange = ()=>{ guardScope = scope.value; refreshGuardUI(); };
+  const mode = document.createElement("select"); mode.id = "selGuardMode";
+  attachTip(mode, "GUARD MODE",
+    "FREE: nothing is held, the default. PROTECTED: the frame stays a full rectangle; effects that pull it off its edges are held at zero and movements are covered by the EDGE FILL. STRICT: PROTECTED, and the vignette, bezel, glass and display furniture come off too.",
+    "Each switch below can be set by hand, which overrides the mode for that one thing.");
+  const own = document.createElement("option"); own.value = "follow"; own.textContent = "FOLLOW ALL CHANNELS"; mode.appendChild(own);
+  BI.GUARD_MODES.forEach(m=>{ const o = document.createElement("option"); o.value = m; o.textContent = m.toUpperCase(); mode.appendChild(o); });
+  mode.onchange = ()=>{
+    pushHistory();
+    if(guardScope === "M"){ const s = BI.clone(frameGuard); s.mode = mode.value === "follow" ? "free" : mode.value; if(s.mode === "free") s.allow = {}; frameGuard = BI.guardNormalize(s); }
+    else if(mode.value === "follow") delete frameGuardCh[guardScope];
+    else { const s = BI.clone(guardFor(guardScope)); s.mode = mode.value; frameGuardCh[guardScope] = BI.guardNormalize(s); }
+    bumpParams(); refreshGuardUI();
+  };
+  const edge = document.createElement("select"); edge.id = "selGuardEdge";
+  attachTip(edge, "EDGE FILL", "What covers the frame when an allowed movement would show its edge. OVERSCAN zooms in just enough; MIRROR and WRAP fill with the picture folded or tiled; CLAMP scales the movement back; BLACK shows the edge.");
+  BI.GUARD_EDGES.forEach(e=>{ const o = document.createElement("option"); o.value = e; o.textContent = "EDGE: "+e.toUpperCase(); edge.appendChild(o); });
+  edge.onchange = ()=>{
+    pushHistory();
+    const s = BI.clone(guardScope === "M" ? frameGuard : guardFor(guardScope));
+    s.edge = edge.value;
+    if(guardScope === "M") frameGuard = BI.guardNormalize(s); else frameGuardCh[guardScope] = BI.guardNormalize(s);
+    bumpParams(); refreshGuardUI();
+  };
+  r1.appendChild(scope); r1.appendChild(mode); r1.appendChild(edge);
+  box.appendChild(r1);
+  const grid = document.createElement("div"); grid.className = "guardgrid";
+  const cells = {};
+  for(const f of BI.GUARD_FEATURES){
+    const b = document.createElement("button"); b.className = "guardcell";
+    attachTip(b, f.label, f.tip, "Click to cycle: as the mode says · always allowed · always held");
+    b.onclick = ()=>{
+      const target = guardScope === "M" ? frameGuard : frameGuardCh[guardScope];
+      if(!target || target.mode === "free") return;
+      pushHistory();
+      const cur = target.allow[f.id];
+      if(cur === undefined) target.allow[f.id] = true;
+      else if(cur === true) target.allow[f.id] = false;
+      else delete target.allow[f.id];
+      bumpParams(); refreshGuardUI();
+    };
+    grid.appendChild(b); cells[f.id] = b;
+  }
+  box.appendChild(grid);
+  const note = document.createElement("div"); note.className = "guardnote";
+  box.appendChild(note);
+  d.appendChild(box);
+  guardUI = {scope, mode, edge, cells, note};
+  refreshGuardUI();
+}
+function refreshGuardUI(){
+  if(!guardUI) return;
+  const u = guardUI;
+  u.scope.value = guardScope;
+  const isCh = guardScope !== "M";
+  const followOpt = u.mode.querySelector("option[value=follow]");
+  if(followOpt) followOpt.hidden = !isCh;
+  const s = isCh ? (frameGuardCh[guardScope] || null) : frameGuard;
+  const eff = isCh ? guardFor(guardScope) : frameGuard;
+  u.mode.value = isCh && !s ? "follow" : eff.mode;
+  u.edge.value = eff.edge;
+  u.edge.disabled = eff.mode === "free" || (isCh && !s);
+  for(const f of BI.GUARD_FEATURES){
+    const b = u.cells[f.id];
+    const ok = BI.guardAllowed(eff, f.id);
+    const manual = eff.allow && typeof eff.allow[f.id] === "boolean";
+    b.textContent = (ok ? "○ " : "● ") + f.label;
+    b.classList.toggle("held", !ok);
+    b.classList.toggle("manual", manual);
+    b.disabled = eff.mode === "free" || (isCh && !s);
+  }
+  const owned = CHANNELS.filter(c=>frameGuardCh[c]);
+  u.note.textContent = (eff.mode === "free" ? "FREE: nothing is held." : "● held · ○ allowed · underlined = set by hand.")
+    + (owned.length ? "  Own guard: " + owned.join(" ") + "." : "");
+  const led = secEls.guard && secEls.guard.querySelector(".led");
+  if(led) led.classList.toggle("on", guardActive());
+}
 /* ---------------- offline MP4 render (WebCodecs) ---------------- */
 let renderCancel = false;
 /* The blob handed to the download used to be left for the garbage collector,
@@ -13819,6 +15713,7 @@ let renderCancel = false;
    has already been clicked by the time the next render starts, so releasing
    it then is safe and is the last moment it can be done automatically. */
 let lastRenderUrl = null;
+let renderResult = null;     /* the finished file, when the API asked for it back */
 document.getElementById("btnRenderCancel").onclick = ()=>{ renderCancel = true; };
 document.getElementById("btnRender").onclick = ()=>{ offlineRender().catch(e=>{
   console.error(e); toast("Render failed: "+e.message, true);
@@ -13834,7 +15729,8 @@ document.getElementById("btnRender").onclick = ()=>{ offlineRender().catch(e=>{
    if one is loaded and AUDIO REACT is listening to it, because that is then the
    piece's soundtrack rather than the clip's. A live input cannot be rendered
    offline at all, and says so instead of quietly producing silence. */
-async function decodeRenderAudio(seconds, clockCh){
+async function decodeRenderAudio(seconds, clockCh, startAt){
+  startAt = Math.max(0, startAt || 0);
   if(!("AudioEncoder" in window)) return {buf:null, why:"this browser has no audio encoder"};
   let url = "", label = "";
   if(audioMode === "file" && audioFileEl && audioFileEl.src){
@@ -13860,7 +15756,9 @@ async function decodeRenderAudio(seconds, clockCh){
          you are working against it; a clip's own soundtrack is exactly as long
          as the render and simply runs out */
       const loop = (audioMode === "file");
-      for(let i=0;i<n;i++) to[i] = loop ? from[i % from.length] : (i < from.length ? from[i] : 0);
+      /* a take starts its soundtrack where it was locked to it */
+      const off = Math.round(startAt * sr);
+      for(let i=0;i<n;i++){ const j = i + off; to[i] = loop ? from[j % from.length] : (j < from.length ? from[j] : 0); }
     }
     ac.close();
     /* Ask before promising. The muxer is built with an audio track declared up
@@ -13884,7 +15782,21 @@ async function decodeRenderAudio(seconds, clockCh){
    a patch running B against D would refuse to render at all. Any channel with a
    timeline will do, and when more than one has one the longest wins, since that
    is the one whose end is the end of the piece. */
-function renderClock(){
+/* A take is a clock too, and when there is one it wins if it is playing or
+   there is no clip: the render is then the performance, start to finish (or
+   the looped passage), with every source change in it. */
+function renderClock(opts){
+  opts = opts || {};
+  const hasTake = perfRec.data.length > 0 && perfRec.len > 0;
+  const clip = renderClipClock();
+  if(hasTake && (opts.take || perfRec.mode === "play" || !clip) && opts.take !== false){
+    const r = opts.range || (perfRec.range && perfRec.loop ? perfRec.range : null);
+    const a = r ? r[0] : 0, b = r ? r[1] : perfRec.len;
+    return {take:true, start:a, dur:Math.max(1/30, b - a), video:null, ch:null};
+  }
+  return clip;
+}
+function renderClipClock(){
   let best = null;
   for(const ch of CHANNELS){
     const S = SRC[ch];
@@ -13895,8 +15807,9 @@ function renderClock(){
   }
   return best;
 }
-async function offlineRender(){
-  const clock = renderClock();
+async function offlineRender(opts){
+  opts = opts || {};
+  const clock = renderClock(opts);
   if(!clock){
     toast("Offline render needs a clip with a timeline on one of the channels \u2014 use REC to capture a live or generated patch", true);
     return;
@@ -13924,10 +15837,23 @@ async function offlineRender(){
      decoded before anything else is built */
   ovTxt.textContent = "PREPARING AUDIO\u2026";
   await new Promise(r=>setTimeout(r,0));
-  const AU = await decodeRenderAudio(clock.dur, clock.ch);
+  const AU = await decodeRenderAudio(clock.dur, clock.ch,
+    clock.take && perfRec.audio ? (perfRec.audio.offset || 0) + clock.start : 0);
   const aBuf = AU.buf;
-  const video = clock.video;                 /* the clip that sets the length */
-  const wasPlaying = !video.paused;
+  const video = clock.video;                 /* the clip that sets the length (none for a take) */
+  const wasPlaying = video ? !video.paused : false;
+  /* a take render plays the take from its start, once, with chance made
+     repeatable: the same seed draws the same noise, so two renders of one
+     take match frame for frame */
+  const takeWas = clock.take ? {loop:perfRec.loop, mode:perfRec.mode} : null;
+  const nativeRandom = Math.random;
+  if(clock.take){
+    perfReleaseAll(true);
+    perfRec.loop = false;
+    perfRec.mode = "play";
+    let sd = (opts.seed === undefined ? 1 : opts.seed) >>> 0;
+    Math.random = ()=>{ sd = (sd + 0x6D2B79F5) >>> 0; let t = sd; t = Math.imul(t ^ (t >>> 15), t | 1); t ^= t + Math.imul(t ^ (t >>> 7), t | 61); return ((t ^ (t >>> 14)) >>> 0) / 4294967296; };
+  }
   for(const ch of CHANNELS){ try{ SRC[ch].video.pause(); }catch(e){} }
   const oldW = canvas.width, oldH = canvas.height;
   canvas.width = W; canvas.height = H;
@@ -13947,7 +15873,7 @@ async function offlineRender(){
      that are nobody's fault - a decoder giving up on a frame, the disk filling
      - and it has to put the machine back the way it found it when it does. */
   try{
-  if(window.showSaveFilePicker){
+  if(window.showSaveFilePicker && !opts.returnBlob){
     try{
       fileHandle = await window.showSaveFilePicker({suggestedName: suggested,
         types:[{description:"MP4 video", accept:{"video/mp4":[".mp4"]}}]});
@@ -14047,15 +15973,37 @@ async function offlineRender(){
       + " captured before the seek finished"
     : "";
   const t0 = 1000;   // virtual clock offset so time-based effects behave
-  for(let i=0; i<total && !renderCancel; i++){
-    const t = i/fps;
-    await seekTo(video, t);
+  /* each channel's clip: where the take put it, or the render's own time */
+  const seekChannels = async (t, tTake)=>{
     for(const ch of CHANNELS){
       const v = SRC[ch].video;
       if(v === video || SRC[ch].mode !== "file" || SRC[ch].still) continue;
-      if(srcReady(ch) && v.duration && isFinite(v.duration)) await seekTo(v, t % v.duration);
+      if(!(srcReady(ch) && v.duration && isFinite(v.duration))) continue;
+      const want = clock.take ? perfVideoTime(ch, tTake) : null;
+      await seekTo(v, want === null ? t % v.duration : (v.loop ? ((want % v.duration) + v.duration) % v.duration : want));
     }
+  };
+  if(clock.take){
+    /* PRE-ROLL: a feedback loop at the first frame holds what came before it.
+       Running the take for a while first, without recording, fills it the way
+       it was filled when the passage was played in place. */
+    const pre = Math.max(0, Math.min(clock.start, opts.preroll || 0));
+    engineReset();
+    perfSeek(clock.start - pre);
+    const nPre = Math.round(pre*fps);
+    for(let i=0; i<nPre && !renderCancel; i++){
+      const tt = clock.start - pre + i/fps;
+      await seekChannels(tt, tt);
+      renderFrame(t0 - pre + i/fps, 1/fps);
+    }
+    if(!nPre) perfSeek(clock.start);
+  }
+  for(let i=0; i<total && !renderCancel; i++){
+    const t = i/fps;
+    if(video) await seekTo(video, t);
+    await seekChannels(t, clock.take ? clock.start + t : t);
     renderFrame(t0+t, 1/fps);
+    if(opts.onFrame){ try{ opts.onFrame(i, t, total); }catch(e){ console.error(e); } }
     const vf = new VideoFrame(canvas, {timestamp: Math.round(i*1e6/fps), duration: Math.round(1e6/fps)});
     enc.encode(vf, {keyFrame: i%(fps*2)===0});
     vf.close();
@@ -14083,8 +16031,11 @@ async function offlineRender(){
       } else {
         parts.sort((a,b)=>a.position-b.position);
         const blob = new Blob(parts.map(x=>x.data), {type:"video/mp4"});
+        if(opts.returnBlob){ renderResult = blob; }
+        else {
         lastRenderUrl = URL.createObjectURL(blob);
         dl(lastRenderUrl, suggested);
+        }
         toast("Rendered "+total+" frames \u2192 MP4, "+(blob.size/1048576).toFixed(1)+" MB "+audioNote()+seekNote());
       }
     } else {
@@ -14104,8 +16055,10 @@ async function offlineRender(){
     canvas.width = oldW; canvas.height = oldH;
     ov.style.display = "none";
     offline = false; lastT = performance.now()/1000;
+    Math.random = nativeRandom;
+    if(takeWas){ perfRec.loop = takeWas.loop; perfRec.mode = "off"; refreshPerfUI(); }
     /* play() rejects rather than throws when the browser is not in the mood */
-    if(wasPlaying){ try{ video.play().catch(()=>{}); }catch(e){} }
+    if(wasPlaying && video){ try{ video.play().catch(()=>{}); }catch(e){} }
     for(const ch of CHANNELS){
       const S = SRC[ch];
       if(S.video !== video && S.mode === "file" && !S.still){
@@ -14113,6 +16066,8 @@ async function offlineRender(){
       }
     }
   }
+  const out = renderResult; renderResult = null;
+  return out;
 }
 
 /* ---------------- init ---------------- */
@@ -14485,6 +16440,319 @@ if(OUTPUT_MODE){
   if(!resumed) toast("BENDR ready — drop a video anywhere, press / to search the panel, H for help");
   firstRunNotice();
 }
+/* ---------------- BENDR_API ----------------
+   The public, versioned way for anything else to drive BENDR: another app in
+   the same page, a test, a script in the console, or (through the live link
+   below) another app in another window. It speaks in BENDR's own terms,
+   parameters, sources, patches and takes as BENDR_INTERCHANGE defines them,
+   and knows nothing about any particular caller.
+
+   Compatibility: within an API version, calls are only ever added. A field
+   that a caller does not recognise is to be ignored, and a field that BENDR
+   does not recognise in a patch is kept (patches carry other apps' data under
+   "ext" untouched). A breaking change gets a new API version, and the old one
+   is kept alongside it for at least one release. docs/API.md is the reference. */
+const BENDR_API_VERSION = 1;
+const apiListeners = {};
+function apiEmit(ev, data){
+  for(const fn of (apiListeners[ev] || [])){ try{ fn(data); }catch(e){ console.error(e); } }
+}
+function apiCaps(){
+  return {
+    api: BENDR_API_VERSION,
+    formats: Object.assign({}, BI.FORMAT),
+    take: {version: 2, hz: PERF_HZ, maxSeconds: 900, sources: true, macros: true, marks: true, loop: true, overdub: true, audioLock: true},
+    grade: true,
+    guard: {modes: BI.GUARD_MODES.slice(), edges: BI.GUARD_EDGES.slice(), perChannel: true},
+    media: {hash: "sha256", fullLimit: BI.HASH_FULL_LIMIT, slice: BI.HASH_SLICE, kinds: ["video","image"]},
+    sources: BI.SOURCE_KINDS.slice(),
+    render: {offline: ("VideoEncoder" in window), take: true},
+    link: {protocol: LINK_PROTOCOL, messages: LINK_MESSAGES.slice()}
+  };
+}
+function apiDescribe(){
+  return {
+    app: "bendr", version: BENDR_VERSION, api: BENDR_API_VERSION,
+    params: PLIST.map(p=>({id:p.id, name:p.name, sec:p.sec, min:p.min, max:p.max, def:p.def, master:!!p.master})),
+    sections: SECTIONS.map(s=>({id:s.id, name:s.name, master:MASTER_SECS.has(s.id)})),
+    channels: CHANNELS.slice(),
+    switches: Object.keys(BI.SWITCHES), bends: BI.BENDS.slice(),
+    grade: {neutral: Object.assign({}, BI.GRADE_NEUTRAL), palMethods: BI.PAL_METHODS, ditherKinds: BI.DITHER_KINDS,
+            swapOrders: BI.SWAP_ORDERS, isoChannels: BI.ISO_CHANNELS},
+    guard: {modes: BI.GUARD_MODES, edges: BI.GUARD_EDGES,
+            features: BI.GUARD_FEATURES.map(f=>({id:f.id, label:f.label, protected:f.protected, strict:f.strict, motion:!!f.motion}))},
+    presets: PRESETS.map(p=>p[0]),
+    capabilities: apiCaps()
+  };
+}
+function apiParam(id){ const p = P[id]; if(!p) throw new Error("no parameter "+id); return p; }
+const BENDR_API = {
+  version: BENDR_API_VERSION,
+  app: "bendr",
+  build: BENDR_VERSION,
+  interchange: BI,
+  capabilities: apiCaps,
+  describe: apiDescribe,
+  /* ---- patches ---- */
+  getPatch: opts=>serializePatch(opts),
+  loadPatch(patch, opts){
+    if(!BI.isPatch(patch)) throw new Error("not a BENDR patch");
+    if(!opts || opts.undoable !== false) pushHistory();
+    loadPatch(JSON.parse(JSON.stringify(patch)));
+    apiEmit("patch", {loaded:true});
+    return {missing: mediaMissing()};
+  },
+  describePatch: p=>BI.describePatch(p),
+  /* ---- parameters ---- */
+  getParam(id, ch){ const p = apiParam(id); return p.master ? mBase[id] : chanBase[ch || "A"][id]; },
+  setParam(id, v, ch){
+    const p = apiParam(id);
+    v = Math.min(p.max, Math.max(p.min, +v));
+    if(p.master){ mBase[id] = v; morphOverride.add("M:"+id); }
+    else for(const c of (ch ? [ch] : [activeChan])){ chanBase[c][id] = v; morphOverride.add(c+":"+id); }
+    refreshUIThrottled(true);
+    return v;
+  },
+  /* the value being drawn this frame, after modulation, bends and the guard */
+  currentParam(id, ch){ const p = apiParam(id); return p.master ? mCur[id] : chanCur[ch || "A"][id]; },
+  /* ---- sources and media ---- */
+  setSource: (ch, spec)=>applySourceSpec(ch, spec, {quiet:true}),
+  getSource: ch=>currentSourceSpec(ch),
+  media: {
+    has: hashes=>(hashes || []).filter(h=>mediaHas(h)),
+    add(blob, ref){ const e = mediaAddBlob(blob, ref); mediaResolveWaiting(); return mediaRefOf(e); },
+    list: ()=>[...mediaBin.values()].map(mediaRefOf),
+    missing: ()=>mediaMissing(),
+    hash: blob=>BI.contentHash(blob)
+  },
+  /* ---- the take ---- */
+  transport: {
+    play(from){ perfPlay(from); apiEmit("transport", BENDR_API.transport.state()); },
+    stop(){ perfStop(); apiEmit("transport", BENDR_API.transport.state()); },
+    seek(t){ perfSeek(t); },
+    loop(on, a, b){ perfRec.loop = !!on; perfRec.range = (isFinite(a) && isFinite(b) && b > a) ? [a, b] : null; perfChanged(); refreshPerfUI(); },
+    record(){ perfStart(); },
+    state: ()=>({mode: perfRec.mode, t: perfRec.t, len: perfRec.len, loop: perfRec.loop, range: perfRec.range, held: [...perfRec.held], dub: perfRec.dub})
+  },
+  take: {
+    info: ()=>BI.describePatch(serializePatch()),
+    keys: ()=>BI.takeKeys(perfRec.data),
+    lane: k=>BI.takeLane(perfRec.data, k),
+    clearKey(k){ perfClearKey(k); },
+    restoreKey: k=>perfRestoreKey(k),
+    takeOver(k){ perfTakeOver(k); },
+    release(k){ if(k) perfRelease(k); else perfReleaseAll(); },
+    overdub(on){ perfRec.dub = !!on; refreshPerfUI(); },
+    marks: ()=>perfRec.marks.slice()
+  },
+  /* ---- rendering ---- */
+  render: opts=>offlineRender(opts || {}),
+  /* ---- events: "patch", "take", "transport", "link" ---- */
+  on(ev, fn){ (apiListeners[ev] || (apiListeners[ev] = [])).push(fn); return ()=>BENDR_API.off(ev, fn); },
+  off(ev, fn){ const a = apiListeners[ev]; if(a){ const i = a.indexOf(fn); if(i >= 0) a.splice(i, 1); } }
+};
+window.BENDR_API = BENDR_API;
+
+/* ---------------- the live link ----------------
+   Another app opens BENDR in a window of its own and the two talk over
+   postMessage, and nothing else: no shared storage, no cookies, no server,
+   nothing uploaded anywhere. Footage goes from one window to the other in the
+   browser's memory, and only the files BENDR does not already have.
+
+   Who may talk to BENDR is decided three ways, all of which must agree:
+   - the origin. The opener names its origin in the address it opens BENDR at
+     (#link=SESSION&from=ORIGIN), BENDR only answers origins on its list, and
+     the browser itself refuses to deliver a message addressed to an origin to
+     a window that is not at that origin;
+   - the window. Every message must come from the very window that opened this
+     one (event.source === window.opener), not merely from the right origin;
+   - the session. The opener makes a random session id and puts it in the
+     fragment, which never leaves the browser; every message must carry it.
+   clickysteve.github.io is one origin shared by every project page under it,
+   so the origin alone says nothing about which app is talking there: on that
+   origin the window and the session are what keep a link to the app that
+   asked for it. The custom domains are each their own origin.
+
+   Capabilities are negotiated in the handshake: each side lists the messages
+   and formats it understands, and only what both understand is used. The
+   file route (SEND saves a package, LOAD/drop opens it) always works, with or
+   without a link. */
+const LINK_PROTOCOL = "bendr-link/1";
+const LINK_MESSAGES = ["hello","welcome","media-have","media-want","media-put","patch-load","patch-return","status","bye"];
+/* the apps BENDR answers, where they are actually served */
+const LINK_ORIGINS_PROD = [
+  "https://cutr.allmyfriendsaresynths.com",
+  "https://clickysteve.github.io"
+];
+function linkDevBuild(){ return /^(localhost|127\.0\.0\.1|\[::1\])$/.test(location.hostname); }
+function linkOriginAllowed(o){
+  if(typeof o !== "string") return false;
+  if(LINK_ORIGINS_PROD.indexOf(o) >= 0) return true;
+  /* a development build of BENDR talks to development builds of other apps,
+     and only then */
+  return linkDevBuild() && /^http:\/\/(localhost|127\.0\.0\.1|\[::1\]):\d{2,5}$/.test(o);
+}
+const link = {state:"off", session:"", origin:"", peer:null, caps:null, app:"", from:"", sent:0};
+function linkSend(type, body, transfer){
+  if(!link.peer || link.state === "off") return false;
+  try{ link.peer.postMessage(Object.assign({proto:LINK_PROTOCOL, session:link.session, type}, body || {}), link.origin, transfer || []); return true; }
+  catch(e){ console.warn("link send failed", e); return false; }
+}
+function linkParse(){
+  const h = location.hash.replace(/^#/, "");
+  if(!h) return null;
+  const q = new URLSearchParams(h);
+  const session = q.get("link"), from = q.get("from");
+  if(!session || !from) return null;
+  return {session, from};
+}
+function linkStart(){
+  const want = linkParse();
+  if(!want) return;
+  /* the fragment has done its job; take it out of the address bar */
+  try{ history.replaceState(null, "", location.pathname + location.search); }catch(e){}
+  if(!/^[A-Za-z0-9_-]{16,128}$/.test(want.session)){ console.warn("link: malformed session"); return; }
+  if(!linkOriginAllowed(want.from)){ toast("A page at "+want.from+" asked to link to BENDR. It is not on the list, so BENDR is not answering.", true); return; }
+  if(!window.opener){ toast("The link was asked for, but the window that asked has gone", true); return; }
+  link.state = "hello"; link.session = want.session; link.origin = want.from; link.peer = window.opener;
+  linkSend("hello", {app:"bendr", build:BENDR_VERSION, caps:apiCaps()});
+  refreshLinkUI();
+}
+window.addEventListener("message", e=>{
+  const d = e.data;
+  if(!d || typeof d !== "object" || d.proto !== LINK_PROTOCOL) return;
+  /* origin, window and session, every message */
+  if(link.state === "off" || e.origin !== link.origin || e.source !== link.peer || d.session !== link.session) return;
+  linkHandle(d).catch(err=>{ console.error(err); linkSend("status", {error:String(err && err.message || err)}); });
+});
+async function linkHandle(d){
+  switch(d.type){
+    case "welcome":
+      if(link.state !== "hello") return;
+      link.state = "on";
+      link.app = String(d.app || "app").slice(0, 24);
+      link.caps = d.caps || {};
+      toast("Linked to "+link.app.toUpperCase()+"  ·  RETURN sends your edit back");
+      refreshLinkUI(); apiEmit("link", {state:"on", app:link.app});
+      return;
+    case "media-want":
+      /* "which of these do you have?": answer with the ones BENDR holds, so
+         nothing it already has is sent again */
+      if(link.state !== "on") return;
+      linkSend("media-have", {ask:d.ask, have:(d.hashes || []).filter(h=>typeof h === "string" && mediaHas(h))});
+      return;
+    case "media-put":
+      if(link.state !== "on" || !d.blob || !d.ref) return;
+      if(!(d.blob instanceof Blob)) return;
+      { const ent = mediaAddBlob(d.blob, d.ref); mediaResolveWaiting(); linkSend("status", {got:ent.hash || ent.id}); }
+      return;
+    case "patch-load":
+      if(link.state !== "on" || !BI.isPatch(d.patch)) return;
+      pushHistory();
+      loadPatch(d.patch);
+      link.from = d.ref ? String(d.ref).slice(0, 128) : "";
+      if(perfRec.data.length && d.play !== false) perfPlay(0);
+      { const miss = mediaMissing();
+        toast("From "+link.app.toUpperCase()+": "+(d.label ? String(d.label).slice(0,60) : "a performance")
+              + (miss.length ? "  ·  waiting for "+miss.length+" file"+(miss.length===1?"":"s") : ""), !!miss.length); }
+      refreshLinkUI(); apiEmit("patch", {from:link.app});
+      return;
+    case "bye":
+      linkClose(true);
+      return;
+  }
+}
+/* send the edited performance back: the same patch SAVE would write */
+async function linkReturn(){
+  if(link.state !== "on"){ toast("Not linked: SAVE writes the patch to a file, which the other app can open", true); return; }
+  if(perfRec.mode === "play") perfReleaseAll(true);
+  try{ await mediaSettle(); }catch(e){}
+  const patch = serializePatch();
+  linkSend("patch-return", {patch, ref:link.from});
+  toast("Sent back to "+link.app.toUpperCase());
+}
+function linkClose(fromPeer){
+  if(link.state === "off") return;
+  if(!fromPeer) linkSend("bye", {});
+  const app = link.app;
+  link.state = "off"; link.peer = null; link.session = ""; link.origin = ""; link.caps = null;
+  refreshLinkUI(); apiEmit("link", {state:"off"});
+  if(fromPeer) toast((app || "The other app").toUpperCase()+" closed the link. SAVE still writes the patch to a file.");
+}
+window.addEventListener("beforeunload", ()=>{ if(link.state !== "off") linkSend("bye", {}); });
+function refreshLinkUI(){
+  const b = document.getElementById("btnLinkReturn");
+  if(!b) return;
+  b.style.display = link.state === "off" ? "none" : "";
+  b.textContent = link.state === "on" ? "↩ RETURN TO "+(link.app || "APP").toUpperCase() : "LINKING…";
+  b.disabled = link.state !== "on";
+}
+function buildLinkUI(){
+  const host = document.getElementById("btnSave");
+  if(!host || document.getElementById("btnLinkReturn")) return;
+  const b = document.createElement("button");
+  b.id = "btnLinkReturn"; b.className = host.className; b.style.display = "none";
+  attachTip(b, "RETURN", "Sends the patch and the take, as they are now, back to the app that sent them. The other app decides what to do with it, and keeps what it had until you say so there.",
+    "SAVE writes the same thing to a file, which works with or without a link.");
+  b.onclick = linkReturn;
+  host.parentNode.insertBefore(b, host.nextSibling);
+}
+
+/* ---------------- media panel ----------------
+   What is in the bin, which channel or take uses it, and what a loaded patch
+   asked for and did not find. Lives on the PERFORM tab beside the recorder. */
+function renderMediaPanel(){
+  const host = document.getElementById("mediaPanel");
+  if(!host) return;
+  host.innerHTML = "";
+  const used = mediaInUse();
+  const ents = [...mediaBin.values()].filter((e,i,a)=>a.indexOf(e) === i);
+  for(const e of ents){
+    const row = document.createElement("div"); row.className = "mediarow";
+    const on = CHANNELS.filter(ch=>SRC[ch].mode === "file" && SRC[ch].mediaId === e.id);
+    row.textContent = (e.kind === "image" ? "▣ " : "▶ ") + e.name.slice(0, 34)
+      + "  " + (e.bytes/1048576).toFixed(1) + " MB"
+      + (on.length ? "  ·  " + on.join("") : used.has(e.id) ? "  ·  TAKE" : "")
+      + (e.hash ? "" : "  ·  …");
+    row.title = (e.hash ? "sha256 " + e.hash : "identifying…");
+    host.appendChild(row);
+  }
+  for(const r of mediaMissing()){
+    const row = document.createElement("div"); row.className = "mediarow missing";
+    row.textContent = "✕ " + r.name.slice(0, 34) + "  " + (r.bytes ? (r.bytes/1048576).toFixed(1) + " MB" : "") + "  ·  DROP TO RELINK";
+    row.title = "This patch uses this file and it is not here. Drop it (or the folder's files) on the window: it is matched by content, so a renamed copy is found too.";
+    host.appendChild(row);
+  }
+  if(!ents.length && !mediaMissing().length){
+    const e = document.createElement("div"); e.className = "mediarow paldim"; e.textContent = "NO MEDIA LOADED";
+    host.appendChild(e);
+  }
+}
+function buildMediaUI(){
+  const pd = document.getElementById("pfmain");
+  if(!pd || document.getElementById("mediaPanel")) return;
+  const col = document.createElement("div"); col.className = "pfcol";
+  const h = document.createElement("h4"); h.textContent = "MEDIA"; col.appendChild(h);
+  const list = document.createElement("div"); list.id = "mediaPanel"; list.className = "mediapanel";
+  col.appendChild(list);
+  const fb = document.createElement("button"); fb.textContent = "FORGET UNUSED";
+  attachTip(fb, "FORGET UNUSED", "Lets go of every file that no channel and no take is using. Files are held so that a take can switch back to them instantly and nothing is ever decoded or sent twice.");
+  fb.onclick = ()=>{ const n = mediaForgetUnused(); toast(n ? "Let go of "+n+" file"+(n===1?"":"s") : "Everything in the bin is in use"); };
+  col.appendChild(fb);
+  const note = pd.querySelector(".pfnote");
+  pd.insertBefore(col, note || null);
+  renderMediaPanel();
+}
+
+/* A few things here only exist once the panel has been built, which happens in
+   init (p44); this runs after it. */
+function apiInit(){
+  buildLinkUI(); buildMediaUI(); refreshMarksUI(); refreshLinkUI();
+  linkStart();
+  apiEmit("ready", {version:BENDR_VERSION});
+}
+if(document.readyState === "complete") setTimeout(apiInit, 0);
+else window.addEventListener("load", ()=>setTimeout(apiInit, 0));
 </script>
 </body>
 </html>

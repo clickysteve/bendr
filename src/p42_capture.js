@@ -439,53 +439,264 @@ window.__snapHit = i=>{ if(snapStoreArm){ snapStore(i); snapStoreArm=false; } el
    Samples every base value 24 times a second and stores only what changed, so
    a long take is a few hundred kilobytes rather than a video. Playing it back
    moves the controls, which means the same performance can be replayed against
-   different footage. */
-const perfRec = {mode:"off", data:[], t:0, len:0, loop:true, cursor:0, acc:0};
+   different footage.
+
+   A take (format version 2, BENDR_INTERCHANGE describes it) also carries what
+   each channel is looking at and when that changes, the places a channel's
+   memory starts again from nothing, the macros, the mode switches, the grade's
+   palette and the frame guard. Version 1 takes, which have none of those, play
+   exactly as they always did.
+
+   Editing a take without throwing it away:
+   - Touch any control while a take plays and it is yours: playback stops
+     writing that one control and leaves the rest running. RELEASE hands it
+     back to the take.
+   - With OVERDUB on, what you do with a control you have taken over is
+     written into the take when you release it, over the stretch you held it,
+     and the take carries on from there exactly as before.
+   - Right-click a control for CLEAR (it holds one value for the whole take)
+     and RESTORE (its original movement comes back from the take as it was
+     first recorded or imported).
+   - IN and OUT mark a passage; LOOP with a passage marked loops just that. */
+const perfRec = {mode:"off", data:[], t:0, len:0, loop:true, cursor:0, acc:0,
+  v:2, sources:[], marks:[], range:null, orig:null, audio:null,
+  held:new Set(), dub:false, dubPts:new Map(), dubFrom:new Map(), rev:0};
 const PERF_HZ = 24;
+const PERF_SW = Object.keys(BI.SWITCHES).filter(n=>n !== "act" && n !== "pal" && n !== "fg");
+function swPath(n){ return BI.SWITCHES[n]; }
+function swGet(n){
+  const path = swPath(n);
+  if(path.indexOf("busSrc.") === 0){ const q = path.split("."); return busSrc[q[1]][+q[2]]; }
+  return eval(path);
+}
+function swSet(n, v){
+  const path = swPath(n);
+  if(!path) return;
+  if(path.indexOf("busSrc.") === 0){
+    const q = path.split(".");
+    if(CHANNELS.indexOf(v) >= 0){ busSrc[q[1]][+q[2]] = v; if(typeof refreshBusUI === "function") refreshBusUI(); }
+    return;
+  }
+  if(path === "activeChan"){ if(CHANNELS.indexOf(v) >= 0) setActiveChan(v); return; }
+  eval(path+" = v");
+  if(path === "mixTopo" && typeof refreshLayerUI === "function") refreshLayerUI();
+}
 function perfFlat(){
   const o = {};
   for(const ch of CHANNELS){ const cb = chanBase[ch]; for(const p of CLIST) o[ch+":"+p.id] = cb[p.id]; }
   for(const p of MLIST) o["M:"+p.id] = mBase[p.id];
   for(const k in bendHeld) o["#"+k] = bendHeld[k] ? 1 : 0;
-  o["#mix"] = mixMode; o["#mix2"] = mixMode2; o["#mixM"] = mixModeM;
-  o["#wrap"] = fbWrap; o["#nl"] = fbNL; o["#blend"] = fbBlend; o["#mir"] = fbMirror;
-  o["#ff"] = flowField; o["#fe"] = flowEdge; o["#model"] = outModel; o["#field"] = fieldSrc;
+  for(const n of PERF_SW) o["#"+n] = swGet(n);
+  o["#pal"] = BI.paletteString(gradePalette);
+  o["#fg"] = BI.guardString(frameGuard);
+  for(const ch of CHANNELS) o["#fg:"+ch] = frameGuardCh[ch] ? BI.guardString(frameGuardCh[ch]) : "";
+  for(const m of mods) if(m.type === "macro") o["@"+m.id] = m.val;
   return o;
 }
 function perfApply(k, v){
-  if(k.charAt(0) === "#"){
+  const c0 = k.charAt(0);
+  if(c0 === "#"){
     const n = k.slice(1);
     if(n in bendHeld){ bendHeld[n] = !!v; markBend(n, !!v); return; }
-    const map = {mix:"mixMode", mix2:"mixMode2", mixM:"mixModeM", wrap:"fbWrap", nl:"fbNL",
-                 blend:"fbBlend", mir:"fbMirror", ff:"flowField", fe:"flowEdge",
-                 model:"outModel", field:"fieldSrc"};
-    if(map[n]) eval(map[n]+" = v");
+    if(n === "pal"){ setGradePalette(BI.paletteFrom(v)); return; }
+    if(n === "fg"){ frameGuard = BI.guardParse(v) || BI.guardDefault("free"); bumpParams(); refreshGuardUI(); return; }
+    if(n.indexOf("fg:") === 0){
+      const ch = n.slice(3);
+      if(CHANNELS.indexOf(ch) < 0) return;
+      if(v) frameGuardCh[ch] = BI.guardParse(v); else delete frameGuardCh[ch];
+      bumpParams(); refreshGuardUI(); return;
+    }
+    if(BI.SWITCHES[n]) swSet(n, v);
+    return;
+  }
+  if(c0 === "@"){
+    const m = modById(k.slice(1));
+    if(m && m.type === "macro") m.val = v;
     return;
   }
   const i = k.indexOf(":");
+  if(i < 0) return;
   const ch = k.slice(0,i), id = k.slice(i+1);
+  if(!P[id]) return;
   if(ch === "M") mBase[id] = v; else if(chanBase[ch]) chanBase[ch][id] = v;
+}
+/* what a keyframe does besides moving controls: change a channel's source, or
+   start a channel's memory again from nothing */
+function perfFrameExtras(f, at){
+  if(f.src) for(const ch in f.src){
+    const spec = perfRec.sources[f.src[ch]];
+    if(spec && CHANNELS.indexOf(ch) >= 0){
+      applySourceSpec(ch, spec, {quiet:true, noUI: ch !== activeChan, at: Math.max(0, perfRec.t - f.t)});
+      if(spec.kind !== "file") SRC[ch].patClock = spec.clock || 0;
+      perfSrcAt[ch] = {spec, t:f.t};
+    }
+  }
+  if(f.reset) for(const ch of f.reset) if(CHANNELS.indexOf(ch) >= 0){
+    flushChannelState(ch);
+    const S = SRC[ch];
+    if(S.mode !== "file") S.patClock = (perfSrcAt[ch] && perfSrcAt[ch].spec.clock) || 0;
+  }
+}
+const perfSrcAt = {};                /* ch -> {spec, t}: the source a take put there, and when */
+let perfIdx = null, perfIdxRev = -1;
+function perfIndex(){
+  if(perfIdx && perfIdxRev === perfRec.rev) return perfIdx;
+  perfIdx = BI.takeIndex(perfRec.data); perfIdxRev = perfRec.rev;
+  return perfIdx;
+}
+function perfChanged(){ perfRec.rev++; patchDirty++; }
+/* the whole rig as the take has it at t: every control, each channel's source */
+function perfSeek(t, opts){
+  if(!perfRec.data.length) return;
+  t = Math.max(0, Math.min(perfRec.len || 0, t));
+  const s = BI.takeSample(perfIndex(), t);
+  perfRec.t = t;
+  for(const k in s.v) if(!perfRec.held.has(k)) perfApply(k, s.v[k]);
+  for(const ch in s.src){
+    const spec = perfRec.sources[s.src[ch]];
+    if(!spec) continue;
+    const at = s.srcAt[ch] || 0;
+    applySourceSpec(ch, spec, {quiet:true, noUI:true, at: t - at});
+    /* a generated source's clock is where it would have got to */
+    if(spec.kind !== "file") SRC[ch].patClock = (spec.clock || 0) + (t - at)*(SRC[ch].speed || 1);
+    perfSrcAt[ch] = {spec, t:at};
+  }
+  /* the memory of a channel starts again at a seek: what it would have held
+     depends on frames that were never drawn, which is what PRE-ROLL is for */
+  if(!opts || !opts.keepState) for(const ch of CHANNELS) flushChannelState(ch);
+  perfRec.cursor = BI.takeCursor(perfRec.data, t);
+  perfLast = perfFlat();
+  perfAudioSync(true);
+  syncChanInputUI(); refreshUI(); refreshToggles();
 }
 let perfLast = null;
 function perfStart(){
   perfRec.data = [{t:0, v:perfFlat()}];
+  perfRec.sources = []; perfRec.marks = []; perfRec.range = null; perfRec.orig = null; perfRec.audio = null;
+  perfRec.held.clear(); perfRec.dubPts.clear(); perfRec.dubFrom.clear();
+  perfRec.v = 2;
+  perfSrcLast = {};
+  perfNoteSources(perfRec.data[0]);
   perfLast = {...perfRec.data[0].v};
   perfRec.mode = "rec"; perfRec.t = 0; perfRec.acc = 0; perfRec.cursor = 0;
+  perfChanged();
   refreshPerfUI(); toast("Recording performance — every control you touch is being written down");
 }
+/* a source change while recording goes into the take as a keyframe's src */
+let perfSrcLast = {};
+function perfNoteSources(frame){
+  for(const ch of CHANNELS){
+    const spec = currentSourceSpec(ch);
+    const key = BI.sourceKey(spec);
+    if(perfSrcLast[ch] === key) continue;
+    perfSrcLast[ch] = key;
+    let i = perfRec.sources.findIndex(s=>BI.sourceKey(s) === key);
+    if(i < 0){ perfRec.sources.push(BI.sourceNormalize(spec)); i = perfRec.sources.length - 1; }
+    (frame.src || (frame.src = {}))[ch] = i;
+  }
+}
 function perfStop(){
-  if(perfRec.mode === "rec") perfRec.len = perfRec.t;
-  perfRec.mode = "off"; refreshPerfUI();
+  if(perfRec.mode === "rec"){
+    perfRec.len = perfRec.t;
+    if(!perfRec.orig) perfRec.orig = BI.clone(perfRec.data);
+  }
+  if(perfRec.mode === "play") perfReleaseAll(true);
+  perfRec.mode = "off";
+  perfAudioSync(false);
+  refreshPerfUI();
 }
-function perfPlay(){
+function perfPlay(from){
   if(!perfRec.data.length){ toast("Nothing recorded yet", true); return; }
-  perfRec.mode = "play"; perfRec.t = 0; perfRec.cursor = 0; perfRec.acc = 0;
-  /* the opening keyframe puts the rig back where the take started */
-  const f0 = perfRec.data[0];
-  for(const k in f0.v) perfApply(k, f0.v[k]);
-  refreshUI(); refreshToggles(); refreshPerfUI();
+  perfRec.mode = "play"; perfRec.acc = 0;
+  const a = (perfRec.range && perfRec.loop) ? perfRec.range[0] : 0;
+  perfSeek(from !== undefined ? from : a);
+  refreshPerfUI();
 }
-function perfClear(){ perfRec.data = []; perfRec.len = 0; perfRec.mode = "off"; refreshPerfUI(); }
+function perfClear(){
+  perfRec.data = []; perfRec.len = 0; perfRec.mode = "off";
+  perfRec.sources = []; perfRec.marks = []; perfRec.range = null; perfRec.orig = null; perfRec.audio = null;
+  perfRec.held.clear(); perfRec.dubPts.clear(); perfRec.dubFrom.clear();
+  perfChanged(); refreshPerfUI();
+}
+/* ---- taking over, overdubbing, releasing ---- */
+function perfTakeOver(k){
+  if(perfRec.held.has(k)) return;
+  perfRec.held.add(k);
+  if(perfRec.dub){ perfRec.dubFrom.set(k, perfRec.t); perfRec.dubPts.set(k, []); }
+  refreshHeldUI();
+}
+/* hand a control back to the take. With overdub on, what was done with it
+   while it was held is written in first; either way it then follows the take
+   from where the take has got to. */
+function perfRelease(k, quiet){
+  if(!perfRec.held.has(k)) return;
+  perfRec.held.delete(k);
+  const pts = perfRec.dubPts.get(k);
+  if(pts && pts.length){
+    pushHistory();
+    const t0 = perfRec.dubFrom.get(k), t1 = perfRec.t;
+    perfRec.data = t1 >= t0 ? BI.takeOverdub(perfRec.data, k, pts, t0, t1)
+                            : BI.takeOverdub(perfRec.data, k, pts.filter(p=>p[0] >= t0), t0, perfRec.len);
+    perfChanged();
+    if(!quiet) toast("Overdub written: "+perfKeyName(k));
+  }
+  perfRec.dubPts.delete(k); perfRec.dubFrom.delete(k);
+  /* back to the take's value right now */
+  const s = BI.takeSample(perfIndex(), perfRec.t);
+  if(k in s.v) perfApply(k, s.v[k]);
+  if(perfLast) perfLast[k] = perfFlat()[k];
+  refreshHeldUI(); refreshUIThrottled(true);
+}
+function perfReleaseAll(quiet){ for(const k of [...perfRec.held]) perfRelease(k, quiet); }
+function perfKeyName(k){
+  const pk = BI.parseKey(k);
+  if(pk.kind === "master") return (P[pk.id] ? P[pk.id].name : pk.id);
+  if(pk.kind === "channel") return (P[pk.id] ? P[pk.id].name : pk.id)+" ("+pk.ch+")";
+  if(pk.kind === "macro"){ const m = modById(pk.id); return m ? m.name : pk.id; }
+  return k.slice(1).toUpperCase();
+}
+/* the keys a parameter row stands for, on the channel being edited */
+function perfKeysFor(p){
+  if(p.master) return ["M:"+p.id];
+  return linkChans ? CHANNELS.map(ch=>ch+":"+p.id) : [activeChan+":"+p.id];
+}
+function perfTakeMoves(k){ return perfRec.data.some((f,i)=>i > 0 && (k in f.v)); }
+function perfClearKey(k){
+  pushHistory();
+  const cur = perfFlat()[k];
+  perfRec.data = BI.takeClearKey(perfRec.data, k, cur);
+  perfChanged();
+}
+function perfRestoreKey(k){
+  if(!perfRec.orig) return false;
+  pushHistory();
+  perfRec.data = BI.takeRestoreKey(perfRec.data, perfRec.orig, k);
+  perfChanged();
+  if(perfRec.mode === "play"){ const s = BI.takeSample(perfIndex(), perfRec.t); if(k in s.v) perfApply(k, s.v[k]); }
+  return true;
+}
+/* ---- the passage loop and the marks ---- */
+function perfSetIn(){ const b = perfRec.range ? perfRec.range[1] : perfRec.len; perfRec.range = [Math.min(perfRec.t, b), b]; perfChanged(); refreshPerfUI(); }
+function perfSetOut(){ const a = perfRec.range ? perfRec.range[0] : 0; perfRec.range = [a, Math.max(perfRec.t, a + 1/PERF_HZ)]; perfChanged(); refreshPerfUI(); }
+function perfClearRange(){ perfRec.range = null; perfChanged(); refreshPerfUI(); }
+/* ---- the soundtrack a take was made against ---- */
+function perfAudioSync(on){
+  if(typeof audioFileEl === "undefined" || !audioFileEl || !audioFileEl.src) return;
+  const a = perfRec.audio;
+  if(!a) return;
+  try{
+    if(!on){ audioFileEl.pause(); return; }
+    const want = (a.offset || 0) + perfRec.t;
+    if(Math.abs(audioFileEl.currentTime - want) > 0.08) audioFileEl.currentTime = Math.max(0, want);
+    if(perfRec.mode === "play" && audioFileEl.paused && !offline) audioFileEl.play().catch(()=>{});
+  }catch(e){}
+}
+/* where a take wants a channel's clip to be at take time t (offline render) */
+function perfVideoTime(ch, t){
+  const at = perfSrcAt[ch];
+  if(!at || at.spec.kind !== "file" || at.spec.still) return null;
+  return (at.spec.in || 0) + (t - at.t)*(at.spec.speed || 1);
+}
 function updatePerf(dt){
   if(perfRec.mode === "off") return;
   perfRec.t += dt;
@@ -493,45 +704,96 @@ function updatePerf(dt){
     perfRec.acc += dt;
     if(perfRec.acc < 1/PERF_HZ) return;
     perfRec.acc = 0;
-    const now = perfFlat(), d = {};
-    let n = 0;
-    for(const k in now) if(now[k] !== perfLast[k]){ d[k] = now[k]; perfLast[k] = now[k]; n++; }
-    if(n) perfRec.data.push({t:perfRec.t, v:d});
+    const now = perfFlat(), d = BI.takeDiff(perfLast, now);
+    const fr = {t:perfRec.t, v:d || {}};
+    perfNoteSources(fr);
+    if(d) for(const k in d) perfLast[k] = d[k];
+    if(d || fr.src) perfRec.data.push(fr);
     perfRec.len = perfRec.t;
     if(perfRec.t > 900) perfStop();     /* fifteen minutes is plenty */
   } else {
-    while(perfRec.cursor < perfRec.data.length && perfRec.data[perfRec.cursor].t <= perfRec.t){
+    /* anything moved since the take last wrote it was moved by a hand */
+    perfRec.acc += dt;
+    if(perfLast && perfRec.acc >= 1/PERF_HZ){
+      perfRec.acc = 0;
+      const now = perfFlat();
+      const d = BI.takeDiff(perfLast, now);
+      if(d) for(const k in d){
+        if(!perfRec.held.has(k)) perfTakeOver(k);
+        perfLast[k] = d[k];
+      }
+      if(perfRec.dub) for(const k of perfRec.held){
+        const pts = perfRec.dubPts.get(k);
+        if(pts) pts.push([perfRec.t, now[k]]);
+      }
+    }
+    const end = (perfRec.range && perfRec.loop) ? perfRec.range[1] : perfRec.len;
+    while(perfRec.cursor < perfRec.data.length && perfRec.data[perfRec.cursor].t <= Math.min(perfRec.t, end)){
       const f = perfRec.data[perfRec.cursor++];
-      for(const k in f.v) perfApply(k, f.v[k]);
+      for(const k in f.v){
+        if(perfRec.held.has(k)) continue;
+        perfApply(k, f.v[k]);
+        if(perfLast) perfLast[k] = f.v[k];
+      }
+      perfFrameExtras(f);
     }
-    if(perfRec.cursor >= perfRec.data.length && perfRec.t >= perfRec.len){
+    if(perfRec.t >= end && (perfRec.cursor >= perfRec.data.length || perfRec.range)){
       if(perfRec.loop){
-        perfRec.t = 0; perfRec.cursor = 0;
-        const f0 = perfRec.data[0];
-        for(const k in f0.v) perfApply(k, f0.v[k]);
-      } else { perfRec.mode = "off"; }
+        /* an overdub that runs over the loop point is written at the end of
+           the passage, and carries on recording from its start */
+        if(perfRec.dub) for(const k of [...perfRec.held]){
+          const pts = perfRec.dubPts.get(k);
+          if(pts && pts.length){
+            perfRec.data = BI.takeOverdub(perfRec.data, k, pts, perfRec.dubFrom.get(k), end);
+            perfChanged();
+          }
+          perfRec.dubPts.set(k, []);
+          perfRec.dubFrom.set(k, perfRec.range ? perfRec.range[0] : 0);
+        }
+        perfSeek(perfRec.range ? perfRec.range[0] : 0);
+      } else { perfStop(); }
     }
+    if(!offline && (frameNo % 24) === 0) perfAudioSync(true);
     refreshUIThrottled();
   }
   refreshPerfUI();
 }
 let uiThrottle = 0;
-function refreshUIThrottled(){
-  if(++uiThrottle % 6) return;
+function refreshUIThrottled(now){
+  if(!now && ++uiThrottle % 6) return;
   refreshUI();
 }
+function perfFmt(t){ return isFinite(t) ? t.toFixed(1) : "0.0"; }
 function refreshPerfUI(){
   const st = document.getElementById("perfState");
   if(!st) return;
   const m = perfRec.mode;
-  st.textContent = (m==="off" ? (perfRec.len ? "TAKE "+perfRec.len.toFixed(1)+"s" : "NO TAKE")
-                  : m==="rec" ? "REC "+perfRec.t.toFixed(1)+"s"
-                  : "PLAY "+perfRec.t.toFixed(1)+" / "+perfRec.len.toFixed(1)+"s");
+  const r = perfRec.range;
+  st.textContent = (m==="off" ? (perfRec.len ? "TAKE "+perfFmt(perfRec.len)+"s" : "NO TAKE")
+                  : m==="rec" ? "REC "+perfFmt(perfRec.t)+"s"
+                  : "PLAY "+perfFmt(perfRec.t)+" / "+perfFmt(perfRec.len)+"s")
+                  + (r ? "  ·  LOOP "+perfFmt(r[0])+"–"+perfFmt(r[1]) : "")
+                  + (perfRec.held.size ? "  ·  "+perfRec.held.size+" HELD" : "");
   const rb = document.getElementById("perfRecBtn"), pb = document.getElementById("perfPlayBtn"),
-        lb = document.getElementById("perfLoopBtn");
+        lb = document.getElementById("perfLoopBtn"), db = document.getElementById("perfDubBtn"),
+        hb = document.getElementById("perfRelBtn");
   if(rb) rb.classList.toggle("rec-on", m==="rec");
   if(pb) pb.classList.toggle("on", m==="play");
   if(lb) lb.classList.toggle("on", perfRec.loop);
+  if(db) db.classList.toggle("rec-on", perfRec.dub);
+  if(hb) hb.disabled = !perfRec.held.size;
+  const sc = document.getElementById("perfScrub");
+  if(sc && !sc.matches(":active")){ sc.max = Math.max(0.01, perfRec.len); sc.value = perfRec.t; }
+}
+/* a held control is marked on its row, so you can see which ones are yours */
+function refreshHeldUI(){
+  for(const id in uiRefs){
+    const r = uiRefs[id]; if(!r || !r.row) continue;
+    const p = P[id];
+    const keys = p ? perfKeysFor(p) : [];
+    r.row.classList.toggle("held", keys.some(k=>perfRec.held.has(k)));
+  }
+  refreshPerfUI();
 }
 
 /* Crash and reload insurance. A tab crash, an accidental refresh or a laptop
@@ -547,10 +809,11 @@ function writeAutosave(){
      added: one stringify every seven seconds is nothing next to what the
      render loop is doing. */
   try{
-    const st = captureState();
-    st.snapSlots = snapSlots;
-    st.snapGlide = snapGlide;
-    const body = JSON.stringify(st);
+    /* the same patch SAVE writes. A take goes in while it is small enough
+       for the browser's storage; a long one is left to SAVE. */
+    let st = serializePatch({orig:false});
+    let body = JSON.stringify(st);
+    if(body.length > 2.5e6 && st.perfTake){ st = serializePatch({take:false}); body = JSON.stringify(st); }
     if(body === autosaveLastJson) return;
     autosaveLastJson = body;
     localStorage.setItem("bendr.autosave", '{"t":' + Date.now() + ',"st":' + body + '}');
@@ -642,12 +905,36 @@ window.addEventListener("dragover", e=>{
   e.preventDefault(); dropHint.classList.add("show");
 });
 window.addEventListener("dragleave", e=>{ if(e.relatedTarget===null) dropHint.classList.remove("show"); });
-window.addEventListener("drop", e=>{
+/* Several files at once: a patch and the footage it uses, a folder's worth of
+   clips, or the files a loaded patch is waiting for. A patch loads first; then
+   anything the patch (or an earlier one) is missing is matched by content and
+   relinked; whatever is left goes onto the channels in order, starting with
+   the one being edited. One file on its own does exactly what it always did. */
+window.addEventListener("drop", async e=>{
   dropHint.classList.remove("show");
   if(!isFileDrag(e)) return;
   e.preventDefault();
-  const f = e.dataTransfer.files[0];
-  if(f) handleFile(f, activeChan);
+  const files = [...e.dataTransfer.files];
+  if(!files.length) return;
+  if(files.length === 1 && !mediaMissing().length){ handleFile(files[0], activeChan); return; }
+  const patches = files.filter(f=>/\.json$/i.test(f.name));
+  let rest = files.filter(f=>!/\.json$/i.test(f.name));
+  if(patches.length) await loadStateFile(patches[0]);
+  if(mediaMissing().length && rest.length){
+    const got = await mediaRelink(rest);
+    rest = rest.filter(f=>!got.some(g=>g.file === f));
+    if(got.length) toast("Relinked "+got.length+" file"+(got.length===1?"":"s")
+      + (mediaMissing().length ? "  \u00b7  still missing "+mediaMissing().length : ""), !!mediaMissing().length);
+  }
+  if(patches.length && !rest.length) return;
+  let i = CHANNELS.indexOf(activeChan);
+  for(const f of rest.slice(0, CHANNELS.length)){
+    handleFile(f, CHANNELS[i % CHANNELS.length], {quiet: rest.length > 1});
+    i++;
+  }
+  if(rest.length > 1) toast(Math.min(rest.length, 4)+" files onto "+CHANNELS.slice(0).concat(CHANNELS).slice(CHANNELS.indexOf(activeChan), CHANNELS.indexOf(activeChan)+Math.min(rest.length,4)).join(" ")
+    + (rest.length > 4 ? "  \u00b7  the other "+(rest.length-4)+" are in the media bin" : ""));
+  for(const f of rest.slice(CHANNELS.length)) mediaEnsure(f);
 });
 
 
@@ -892,4 +1179,40 @@ function moshDraw(){
   draw();
   gl.disable(gl.BLEND);
   gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
+}
+function refreshMarksUI(){
+  const mk = document.getElementById("perfMarks");
+  if(!mk) return;
+  mk.innerHTML = "";
+  const o0 = document.createElement("option"); o0.value = ""; o0.textContent = perfRec.marks.length ? "JUMP TO MARK…" : "NO MARKS"; mk.appendChild(o0);
+  perfRec.marks.forEach((m,i)=>{
+    const o = document.createElement("option"); o.value = i;
+    o.textContent = perfFmt(m.t)+"s  "+String(m.name || ("MARK "+(i+1))).toUpperCase().slice(0,40);
+    mk.appendChild(o);
+  });
+}
+
+/* Everything that carries on from frame to frame, back to the start: the
+   modulators' phases, the beat clock, content analysis, every buffer the
+   picture feeds back through, and the frame counter. A take rendered after
+   this, with the same seed, is the same file every time. */
+function engineReset(){
+  beatPhase = 0; beatCount = 0;
+  chaosState.cur = 0; chaosState.target = 0; chaosState.timer = 0;
+  spikeV = 0;
+  for(const m of mods){
+    if(m.type === "lfo"){ m.phase = 0; m.snh = 0; m.lastPh = 0; m.d = 0; }
+    else if(m.type === "env"){ m.level = 0; m.stage = "d"; m.prevGate = false; m.gate = false; m.avg = 0; m.beat = 0; }
+  }
+  if(typeof modVal !== "undefined") for(const k in modVal) modVal[k] = 0;
+  anaPrev.fill(0); anaWasOn = false;
+  if(typeof mdAvg !== "undefined") mdAvg = 0.02;
+  if(typeof motionPeak !== "undefined") motionPeak = 0.05;
+  if(typeof cutV !== "undefined") cutV = 0;
+  flushBuffers();
+  for(const ch of CHANNELS){ flushChannelState(ch); SRC[ch].patClock = 0; }
+  if(typeof fieldPrev !== "undefined" && fieldPrev) clearRT(fieldPrev);
+  if(typeof fieldOut !== "undefined" && fieldOut) clearRT(fieldOut);
+  gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+  frameNo = 0; gradeHuePhase = 0;
 }

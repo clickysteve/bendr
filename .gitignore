@@ -1,5 +1,6 @@
 *.png
 !docs/*.png
+!tests/fixtures/*.png
 *.webm
 *.mp4
 *.json

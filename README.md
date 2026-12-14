@@ -251,11 +251,12 @@ The tempo can be typed as well as tapped. Click the number beside TAP and type i
 
 ## Development
 
-Source lives in `src/` as ten parts plus a vendored MP4 muxer. They are concatenated, in order, into a single `<script>`, which is what lets a later part use a `const` from an earlier one with no imports, no bundler and no module loader — and is why the file still runs from `file://` with the network off.
+Source lives in `src/` as thirteen parts plus a vendored MP4 muxer. They are concatenated, in order, into a single `<script>`, which is what lets a later part use a `const` from an earlier one with no imports, no bundler and no module loader — and is why the file still runs from `file://` with the network off.
 
 | part | what is in it |
 |---|---|
 | `p1_shell.html` | markup, all the CSS, the help overlay |
+| `p19_interchange.js` | `BENDR_INTERCHANGE`: the patch and take formats, the grade maths, the frame guard, media hashing. Pure, no DOM; also built as `bendr-interchange.mjs` for other apps |
 | `p20_shaders.js` | GLSL source strings, nothing else |
 | `p21_params.js` | section table, parameter registry, get/set |
 | `p22_help.js` | per-parameter and per-section help text |
@@ -265,7 +266,9 @@ Source lives in `src/` as ten parts plus a vendored MP4 muxer. They are concaten
 | `p41_sources.js` | file, camera, screen, pattern, text, synth, re-entry |
 | `p42_capture.js` | recording, stills, multiview, snapshots, performance recorder |
 | `p43_render.js` | sync model, render loop, deck display |
+| `p43g_grade.js` | GRADE (the finishing grade) and FRAME GUARD |
 | `p44_offline.js` | offline MP4 render, MIDI, keyboard, init |
+| `p45_api.js` | `BENDR_API`, the live link to other apps, the media panel |
 
 Build the single-file `index.html` with:
 
@@ -276,6 +279,17 @@ python3 build.py
 The build syntax-checks the concatenated script, prints the version, the gzipped size and a hash, fails on a size budget, and prints where each part landed so a line number in a stack trace can be resolved by eye. The version lives in exactly one place, `BENDR_VERSION` at the top of `p21_params.js`, and is written into the header and the manual at boot; the build fails if it is missing.
 
 Recording and the offline render both work at the **processing resolution**, not the window size, and the bitrate scales with the pixel rate — glitch material is close to the worst case an encoder ever sees.
+
+Tests live in `tests/` and run with Node's own runner after a build:
+
+```
+python3 build.py
+node --test --test-concurrency=1 tests/*.test.mjs
+```
+
+`interchange.test.mjs` needs nothing but Node. `app.test.mjs` drives the built `index.html` in Chromium through Playwright (`npm install --no-save playwright && npx playwright install chromium`) and is skipped when Playwright is not installed. CI runs both on every push and pull request, and fails if `index.html` or `bendr-interchange.mjs` was not rebuilt.
+
+Other apps talk to BENDR through `BENDR_API`, the live link, or a patch file: `docs/API.md` is the reference.
 
 `test/e2e-example.js` shows how the app is exercised headlessly with Playwright. Note that the canvas is created without `preserveDrawingBuffer`, so reading a frame back has to happen inside the frame callback: `await page.evaluate(() => window.__grab())` returns a data URL captured at the right moment.
 

@@ -937,6 +937,26 @@ body:not(.topo-layers) #dockBody > #layerdock.on ~ #layTopoNote{display:flex;}
 .pfcol h4{font-size:8px; letter-spacing:2px; color:var(--dim); padding-bottom:3px;}
 .snapgrid{display:grid; grid-template-columns:repeat(4,54px); gap:6px;}
 .pfnote{color:var(--dim); font-size:8.5px; line-height:1.5; max-width:340px; flex:1 1 260px;}
+/* GRADE: the palette row */
+.gradepal{display:flex; flex-direction:column; gap:4px; padding:2px 0 6px;}
+.palsw{display:flex; flex-wrap:wrap; gap:3px; min-height:22px; align-items:center;}
+.palcell{width:22px; height:20px; padding:0; border:1px solid var(--line); background:none; cursor:pointer;}
+.paldim{color:var(--dim); font-size:8.5px; letter-spacing:1.5px;}
+/* FRAME GUARD: the switches */
+.guardbox{display:flex; flex-direction:column; gap:5px; padding:2px 0 4px;}
+.guardgrid{display:grid; grid-template-columns:repeat(auto-fill,minmax(150px,1fr)); gap:3px;}
+.guardcell{font-size:8.5px; letter-spacing:1px; text-align:left; padding:3px 6px; min-height:22px;}
+.guardcell.held{color:var(--mag); border-color:var(--mag);}
+.guardcell.manual{text-decoration:underline;}
+.guardcell:disabled{opacity:.45;}
+.guardnote{color:var(--dim); font-size:8.5px; line-height:1.5;}
+/* a control the take is not moving because you have taken it over */
+.prow.held > label{color:var(--amber);}
+.prow.held > label::after{content:" \25cf"; color:var(--amber);}
+/* the media bin */
+.mediapanel{display:flex; flex-direction:column; gap:2px; max-height:120px; overflow:auto; min-width:260px;}
+.mediarow{font-size:8.5px; letter-spacing:.5px; white-space:nowrap; color:var(--txt);}
+.mediarow.missing{color:var(--red);}
 #textdock .edrow{display:flex; align-items:center; gap:8px; padding:5px 0; flex-wrap:wrap;}
 #textdock label{font-size:8.5px; letter-spacing:1.5px; color:var(--dim); white-space:nowrap;}
 #textdock input[type=range]{flex:1 1 80px; min-width:60px;}

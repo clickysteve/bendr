@@ -582,7 +582,7 @@ function renderChannel(ch, now, dt){
   gl.uniform1f(U(progFB,"u_time"), now);
   gl.uniform1f(U(progFB,"u_fbMode"), fbTrailMode?1:0);
   gl.uniform1f(U(progFB,"u_keyMode"), keyChroma?1:0);
-  gl.uniform1f(U(progFB,"u_edgeMode"), edgeMode);
+  gl.uniform1f(U(progFB,"u_edgeMode"), guardEdgeFor(ch));
   gl.uniform1f(U(progFB,"u_fbWrap"), fbWrap);
   gl.uniform1f(U(progFB,"u_fbMirror"), fbMirror);
   gl.uniform1f(U(progFB,"u_fbBlend"), fbBlend);
@@ -933,6 +933,9 @@ function renderFrame(now, dt){
     }
   }
 
+  /* the grade goes over everything, after everything that reads the frame
+     back has read it, so it never feeds back into the picture */
+  gradePass(dt);
   frameEnd(now, dt);
 }
 /* ---------------- the deck's on-screen display ----------------

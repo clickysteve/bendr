@@ -17,6 +17,7 @@ VENDOR = os.path.join(SRC, "vendor") if os.path.isdir(os.path.join(SRC, "vendor"
 # Order is load-bearing: everything lands in one script tag and one scope, so a
 # later part can use a const from an earlier one with no imports and no bundler.
 PARTS = [
+    "p19_interchange.js",  # the shared, pure part: formats, grade, frame guard, takes, media
     "p20_shaders.js",   # GLSL source strings, nothing else
     "p21_params.js",    # section table, parameter registry, get/set
     "p22_help.js",      # per-parameter and per-section help text
@@ -26,14 +27,18 @@ PARTS = [
     "p41_sources.js",   # file, camera, screen, pattern, text, synth, feed
     "p42_capture.js",   # record, stills, multiview, snapshot bank, recorder
     "p43_render.js",    # sync model, render loop, deck display
+    "p43g_grade.js",    # GRADE (the finishing grade) and FRAME GUARD
     "p44_offline.js",   # offline MP4 render, MIDI, keyboard, init
+    "p45_api.js",       # BENDR_API (the public, versioned API) and the live link
 ]
-SIZE_BUDGET = 950_000          # fail rather than drift past this unnoticed
+SIZE_BUDGET = 1_100_000        # fail rather than drift past this unnoticed
 # Raised from 700k at v35.8, and from 900k at v38.8 (which had already drifted
 # to 914k by then — the check caught the drift, not a regression this bump
 # introduced). The budget exists to catch drift, not to cap the thing: the
 # shader source, the codec stage, the scopes and the coverage matte are all
-# real weight added deliberately. It gzips to about 216k.
+# real weight added deliberately. It gzips to about 216k. Raised to 1.1M at
+# v39.0 for the interchange part, GRADE, FRAME GUARD, take editing and the
+# public API, all deliberate.
 
 def read(name, where=None):
     with io.open(os.path.join(where or SRC, name), encoding="utf-8") as f:
@@ -58,6 +63,13 @@ out = (p1[:idx]
 
 with io.open(os.path.join(HERE, "index.html"), "w", encoding="utf-8") as f:
     f.write(out)
+
+# The interchange part also ships on its own, as an ES module other programs
+# import: the same bytes the instrument runs, plus one export line.
+inter = read("p19_interchange.js")
+with io.open(os.path.join(HERE, "bendr-interchange.mjs"), "w", encoding="utf-8") as f:
+    f.write("/* BENDR interchange module, built from src/p19_interchange.js by build.py. MIT. */\n"
+            + inter + "\nexport default BENDR_INTERCHANGE;\nexport { BENDR_INTERCHANGE };\n")
 
 # where each part landed, so index.html:6142 can be resolved by eye
 line = out[:len(out) - len(body) - len('</script>\n</body>\n</html>\n')].count("\n") + 1

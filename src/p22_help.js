@@ -404,6 +404,36 @@ const PHELP = {
   stuckPix:"Dead and stuck pixels. They never move, which is what makes them read as a fault in the panel rather than noise in the signal.",
   osdShow:"The deck\u2019s own on-screen display, burnt in over everything: the transport symbol, a running tape counter and an optional date stamp, in the dot-matrix yellow every camcorder used. Mode and date format are the buttons at the top of this section.",
   osdSize:"How large the display is drawn, relative to the frame.",
+  gradeMix:"How much of the grade lands on the picture. Every grading control moves towards its neutral value as this comes down, so it is a wet/dry for the whole section and a good thing to put on a fader.",
+  gradeExposure:"Light in stops, before anything else in the grade: +1 doubles it, -1 halves it.",
+  gradeBlack:"Where black sits. Up crushes the shadows into black; down lifts them to grey.",
+  gradeWhite:"Where white sits. Lower blows the highlights out sooner.",
+  gradeContrast:"The spread of tones round mid grey.",
+  gradeBright:"Lifts or lowers every tone by the same amount.",
+  gradeGamma:"The mid tones: above 1 opens the shadows, below 1 sinks them.",
+  gradeSat:"Colourfulness of the finished picture. 0 is monochrome, 1 unchanged, 2.5 far beyond.",
+  gradeVib:"Saturation that favours the dull colours and spares the ones already vivid.",
+  gradeHue:"Turns every hue round the colour wheel, in turns: 0.5 is the opposite colour.",
+  gradeCycle:"Keeps the hue turning with the tempo: turns per eight bars at the current BPM. Negative turns the other way.",
+  gradeR:"Red gain on the finished picture.",
+  gradeG:"Green gain on the finished picture.",
+  gradeB:"Blue gain on the finished picture.",
+  gradeWarmth:"Towards orange (plus) or blue (minus), as a pair of gains.",
+  gradeTint:"Towards magenta (plus) or green (minus).",
+  gradeSwap:"Red, green and blue trade places, in the order SWAP ORDER sets. Partway is a mix of the two.",
+  gradeSwapOrder:"Which order the channels are swapped into: 1 RBG, 2 GRB, 3 GBR, 4 BRG, 5 BGR. 0 is RGB, no swap at all.",
+  gradeIso:"Keeps one channel only, as that colour.",
+  gradeIsoCh:"Which channel ISOLATE keeps: 0 red, 1 green, 2 blue.",
+  gradeFalse:"A thermal camera's heat ramp, from brightness.",
+  gradeThresh:"Hard black and the spot colour, split at mid grey (dithered if DITHER is up).",
+  gradeSpot:"The spot colour for THRESHOLD and a duotone GRADIENT MAP: a strong colour at this hue.",
+  gradeGradMap:"Brightness mapped onto the palette, darkest colour to lightest. With no palette it is a duotone from black to the spot colour.",
+  gradePal:"How strongly the palette is applied, by PALETTE METHOD. The palette itself is the row of colours above.",
+  gradePalMethod:"1 GUIDE pulls colours towards the nearest palette colour and keeps brightness; 2 MAP maps brightness along the palette; 3 RESTRICT snaps every pixel to a palette colour; 4 DITHER does the same with ordered dithering; 5 TINT lays the palette's average over the picture.",
+  gradePalSmooth:"For MAP: 0 steps between the palette colours, 1 is a smooth gradient.",
+  gradeRestrict:"Snaps every pixel to the nearest palette colour (an eight-colour home computer palette when the palette is empty).",
+  gradeDither:"Ordered dithering: between palette colours when restricting, between tone levels otherwise.",
+  gradeDitherKind:"The dither pattern: 0 Bayer 2x2, 1 Bayer 4x4, 2 Bayer 8x8, 3 noise.",
   osdGlow:"How much the display blooms. Real burnt-in characters were bright enough to flare slightly against a dark picture.",
 };
 /* the bus 2 and master mixer controls reuse bus 1's descriptions */
@@ -443,6 +473,8 @@ const SECHELP = {
   codec:"An actual encoder and decoder, wired back to back with the bitstream broken in between. Keyframes are removed, differences are held, dropped and re-ordered, and the decoder is left to make what it can of it. Everything else in the instrument is a model of a failure; this one is the failure.",
   glsl:"A fragment shader as the channel's picture, written to the mainImage convention almost every published shader uses. The rest of the rig sits downstream of it, and iChannel0 can be another channel or the finished programme, so it is equally a processing stage. iChannel1 is always the shader's own previous frame.",
   crt:"The master display stage, shared by everything. Not a filter but a model of a screen: mask geometry, beam profile, persistence, and the output transform.",
+  grade:"A colour grade over the finished picture, after the display and everything that feeds the picture back, so a grade never compounds through a loop. Correction, then the creative colour processes: channel swap and isolation, false colour, threshold, gradient maps, palettes and dithering. At its defaults it does nothing and costs nothing.",
+  guard:"Keeps the picture filling the frame while everything inside it carries on. PROTECTED switches off the effects that pull the picture off its edges (perspective, curvature, zoom-out) and covers movements with the EDGE FILL; STRICT also takes off the vignette, bezel, glass and display furniture. FREE, the default, changes nothing. It works on the values after modulation, bends and morph, so nothing can bring the edges back.",
   overlay:"Everything between the picture and the eye: the lens, the glass in front of the screen, the panel itself, and the deck's own burnt-in display. Not effects on the signal, but artefacts of whatever it is being watched through.",
   dct:"A block transform, run in real time rather than round-tripped through a file. Eight-point DCT along one axis, quantise, invert, then the same down the other - separable rather than a true 2D quantisation, but every artefact it makes is a real one.",
   tdisp:"Per-pixel temporal addressing: a ring of twelve whole frames the shader can read per pixel, so each pixel can be looking at a different moment.",
@@ -454,7 +486,7 @@ const SECHELP = {
 };
 
 /* Master sections are single-instance; everything else exists once per channel. */
-const MASTER_SECS = new Set(["mixer","mixer2","mixerM","layers","field","codec","crt","overlay","morph"]);
+const MASTER_SECS = new Set(["mixer","mixer2","mixerM","layers","field","codec","crt","overlay","grade","guard","morph"]);
 const CHANNELS = ["A","B","C","D"];
 const BUSPAIR = {A:"B", B:"A", C:"D", D:"C"};   // each channel's partner on its mixer bus
 /* COPY / SWAP are free routing: any channel to any other. The bus partner is

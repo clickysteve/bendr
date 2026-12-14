@@ -300,3 +300,16 @@ test("a take renders offline, with its source changes, the same twice", {skip}, 
   assert.deepEqual(errors, []);
   await page.close();
 });
+
+test("while linked, RETURN is in view in the header as well as under PATCH", {skip}, async ()=>{
+  const {page, errors} = await open(browser);
+  const seen = ()=>page.evaluate(()=>["btnLinkHdr","btnLinkReturn"].map(id=>{ const r = document.getElementById(id).getBoundingClientRect(); return r.width > 0 && r.height > 0; }));
+  assert.deepEqual(await seen(), [false, false]);
+  await page.evaluate(()=>{ link.state = "on"; link.app = "cutr"; refreshLinkUI(); });
+  assert.deepEqual(await seen(), [true, false]);   /* the menu one shows when PATCH is open */
+  assert.equal(await page.locator("#btnLinkHdr").textContent(), "↩ CUTR");
+  await page.evaluate(()=>{ link.state = "off"; refreshLinkUI(); });
+  assert.deepEqual(await seen(), [false, false]);
+  assert.deepEqual(errors, []);
+  await page.close();
+});

@@ -16689,11 +16689,14 @@ function linkClose(fromPeer){
 }
 window.addEventListener("beforeunload", ()=>{ if(link.state !== "off") linkSend("bye", {}); });
 function refreshLinkUI(){
-  const b = document.getElementById("btnLinkReturn");
-  if(!b) return;
-  b.style.display = link.state === "off" ? "none" : "";
-  b.textContent = link.state === "on" ? "↩ RETURN TO "+(link.app || "APP").toUpperCase() : "LINKING…";
-  b.disabled = link.state !== "on";
+  const app = (link.app || "APP").toUpperCase();
+  for(const [id, on] of [["btnLinkReturn", "↩ RETURN TO "+app], ["btnLinkHdr", "↩ "+app]]){
+    const b = document.getElementById(id);
+    if(!b) continue;
+    b.style.display = link.state === "off" ? "none" : "";
+    b.textContent = link.state === "on" ? on : "LINKING…";
+    b.disabled = link.state !== "on";
+  }
 }
 function buildLinkUI(){
   const host = document.getElementById("btnSave");
@@ -16704,6 +16707,16 @@ function buildLinkUI(){
     "SAVE writes the same thing to a file, which works with or without a link.");
   b.onclick = linkReturn;
   host.parentNode.insertBefore(b, host.nextSibling);
+  // the same, always in view in the header while a link is open (the menu one is beside SAVE)
+  const near = document.getElementById("btnMulti");
+  if(near){
+    const h = document.createElement("button");
+    h.id = "btnLinkHdr"; h.className = "cy"; h.style.display = "none";
+    attachTip(h, "RETURN", "Linked: sends the patch and the take, as they are now, back to the app that sent them. That app shows what changed and asks what to do; nothing there changes until you choose.",
+      "Also under PATCH, beside SAVE FILE.");
+    h.onclick = linkReturn;
+    near.parentNode.insertBefore(h, near);
+  }
 }
 
 /* ---------------- media panel ----------------

@@ -6,6 +6,7 @@ let renderCancel = false;
    has already been clicked by the time the next render starts, so releasing
    it then is safe and is the last moment it can be done automatically. */
 let lastRenderUrl = null;
+let renderResult = null;     /* the finished file, when the API asked for it back */
 document.getElementById("btnRenderCancel").onclick = ()=>{ renderCancel = true; };
 document.getElementById("btnRender").onclick = ()=>{ offlineRender().catch(e=>{
   console.error(e); toast("Render failed: "+e.message, true);
@@ -21,7 +22,8 @@ document.getElementById("btnRender").onclick = ()=>{ offlineRender().catch(e=>{
    if one is loaded and AUDIO REACT is listening to it, because that is then the
    piece's soundtrack rather than the clip's. A live input cannot be rendered
    offline at all, and says so instead of quietly producing silence. */
-async function decodeRenderAudio(seconds, clockCh){
+async function decodeRenderAudio(seconds, clockCh, startAt){
+  startAt = Math.max(0, startAt || 0);
   if(!("AudioEncoder" in window)) return {buf:null, why:"this browser has no audio encoder"};
   let url = "", label = "";
   if(audioMode === "file" && audioFileEl && audioFileEl.src){
@@ -47,7 +49,9 @@ async function decodeRenderAudio(seconds, clockCh){
          you are working against it; a clip's own soundtrack is exactly as long
          as the render and simply runs out */
       const loop = (audioMode === "file");
-      for(let i=0;i<n;i++) to[i] = loop ? from[i % from.length] : (i < from.length ? from[i] : 0);
+      /* a take starts its soundtrack where it was locked to it */
+      const off = Math.round(startAt * sr);
+      for(let i=0;i<n;i++){ const j = i + off; to[i] = loop ? from[j % from.length] : (j < from.length ? from[j] : 0); }
     }
     ac.close();
     /* Ask before promising. The muxer is built with an audio track declared up
@@ -71,7 +75,21 @@ async function decodeRenderAudio(seconds, clockCh){
    a patch running B against D would refuse to render at all. Any channel with a
    timeline will do, and when more than one has one the longest wins, since that
    is the one whose end is the end of the piece. */
-function renderClock(){
+/* A take is a clock too, and when there is one it wins if it is playing or
+   there is no clip: the render is then the performance, start to finish (or
+   the looped passage), with every source change in it. */
+function renderClock(opts){
+  opts = opts || {};
+  const hasTake = perfRec.data.length > 0 && perfRec.len > 0;
+  const clip = renderClipClock();
+  if(hasTake && (opts.take || perfRec.mode === "play" || !clip) && opts.take !== false){
+    const r = opts.range || (perfRec.range && perfRec.loop ? perfRec.range : null);
+    const a = r ? r[0] : 0, b = r ? r[1] : perfRec.len;
+    return {take:true, start:a, dur:Math.max(1/30, b - a), video:null, ch:null};
+  }
+  return clip;
+}
+function renderClipClock(){
   let best = null;
   for(const ch of CHANNELS){
     const S = SRC[ch];
@@ -82,8 +100,9 @@ function renderClock(){
   }
   return best;
 }
-async function offlineRender(){
-  const clock = renderClock();
+async function offlineRender(opts){
+  opts = opts || {};
+  const clock = renderClock(opts);
   if(!clock){
     toast("Offline render needs a clip with a timeline on one of the channels \u2014 use REC to capture a live or generated patch", true);
     return;
@@ -111,10 +130,23 @@ async function offlineRender(){
      decoded before anything else is built */
   ovTxt.textContent = "PREPARING AUDIO\u2026";
   await new Promise(r=>setTimeout(r,0));
-  const AU = await decodeRenderAudio(clock.dur, clock.ch);
+  const AU = await decodeRenderAudio(clock.dur, clock.ch,
+    clock.take && perfRec.audio ? (perfRec.audio.offset || 0) + clock.start : 0);
   const aBuf = AU.buf;
-  const video = clock.video;                 /* the clip that sets the length */
-  const wasPlaying = !video.paused;
+  const video = clock.video;                 /* the clip that sets the length (none for a take) */
+  const wasPlaying = video ? !video.paused : false;
+  /* a take render plays the take from its start, once, with chance made
+     repeatable: the same seed draws the same noise, so two renders of one
+     take match frame for frame */
+  const takeWas = clock.take ? {loop:perfRec.loop, mode:perfRec.mode} : null;
+  const nativeRandom = Math.random;
+  if(clock.take){
+    perfReleaseAll(true);
+    perfRec.loop = false;
+    perfRec.mode = "play";
+    let sd = (opts.seed === undefined ? 1 : opts.seed) >>> 0;
+    Math.random = ()=>{ sd = (sd + 0x6D2B79F5) >>> 0; let t = sd; t = Math.imul(t ^ (t >>> 15), t | 1); t ^= t + Math.imul(t ^ (t >>> 7), t | 61); return ((t ^ (t >>> 14)) >>> 0) / 4294967296; };
+  }
   for(const ch of CHANNELS){ try{ SRC[ch].video.pause(); }catch(e){} }
   const oldW = canvas.width, oldH = canvas.height;
   canvas.width = W; canvas.height = H;
@@ -134,7 +166,7 @@ async function offlineRender(){
      that are nobody's fault - a decoder giving up on a frame, the disk filling
      - and it has to put the machine back the way it found it when it does. */
   try{
-  if(window.showSaveFilePicker){
+  if(window.showSaveFilePicker && !opts.returnBlob){
     try{
       fileHandle = await window.showSaveFilePicker({suggestedName: suggested,
         types:[{description:"MP4 video", accept:{"video/mp4":[".mp4"]}}]});
@@ -234,15 +266,37 @@ async function offlineRender(){
       + " captured before the seek finished"
     : "";
   const t0 = 1000;   // virtual clock offset so time-based effects behave
-  for(let i=0; i<total && !renderCancel; i++){
-    const t = i/fps;
-    await seekTo(video, t);
+  /* each channel's clip: where the take put it, or the render's own time */
+  const seekChannels = async (t, tTake)=>{
     for(const ch of CHANNELS){
       const v = SRC[ch].video;
       if(v === video || SRC[ch].mode !== "file" || SRC[ch].still) continue;
-      if(srcReady(ch) && v.duration && isFinite(v.duration)) await seekTo(v, t % v.duration);
+      if(!(srcReady(ch) && v.duration && isFinite(v.duration))) continue;
+      const want = clock.take ? perfVideoTime(ch, tTake) : null;
+      await seekTo(v, want === null ? t % v.duration : (v.loop ? ((want % v.duration) + v.duration) % v.duration : want));
     }
+  };
+  if(clock.take){
+    /* PRE-ROLL: a feedback loop at the first frame holds what came before it.
+       Running the take for a while first, without recording, fills it the way
+       it was filled when the passage was played in place. */
+    const pre = Math.max(0, Math.min(clock.start, opts.preroll || 0));
+    engineReset();
+    perfSeek(clock.start - pre);
+    const nPre = Math.round(pre*fps);
+    for(let i=0; i<nPre && !renderCancel; i++){
+      const tt = clock.start - pre + i/fps;
+      await seekChannels(tt, tt);
+      renderFrame(t0 - pre + i/fps, 1/fps);
+    }
+    if(!nPre) perfSeek(clock.start);
+  }
+  for(let i=0; i<total && !renderCancel; i++){
+    const t = i/fps;
+    if(video) await seekTo(video, t);
+    await seekChannels(t, clock.take ? clock.start + t : t);
     renderFrame(t0+t, 1/fps);
+    if(opts.onFrame){ try{ opts.onFrame(i, t, total); }catch(e){ console.error(e); } }
     const vf = new VideoFrame(canvas, {timestamp: Math.round(i*1e6/fps), duration: Math.round(1e6/fps)});
     enc.encode(vf, {keyFrame: i%(fps*2)===0});
     vf.close();
@@ -270,8 +324,11 @@ async function offlineRender(){
       } else {
         parts.sort((a,b)=>a.position-b.position);
         const blob = new Blob(parts.map(x=>x.data), {type:"video/mp4"});
+        if(opts.returnBlob){ renderResult = blob; }
+        else {
         lastRenderUrl = URL.createObjectURL(blob);
         dl(lastRenderUrl, suggested);
+        }
         toast("Rendered "+total+" frames \u2192 MP4, "+(blob.size/1048576).toFixed(1)+" MB "+audioNote()+seekNote());
       }
     } else {
@@ -291,8 +348,10 @@ async function offlineRender(){
     canvas.width = oldW; canvas.height = oldH;
     ov.style.display = "none";
     offline = false; lastT = performance.now()/1000;
+    Math.random = nativeRandom;
+    if(takeWas){ perfRec.loop = takeWas.loop; perfRec.mode = "off"; refreshPerfUI(); }
     /* play() rejects rather than throws when the browser is not in the mood */
-    if(wasPlaying){ try{ video.play().catch(()=>{}); }catch(e){} }
+    if(wasPlaying && video){ try{ video.play().catch(()=>{}); }catch(e){} }
     for(const ch of CHANNELS){
       const S = SRC[ch];
       if(S.video !== video && S.mode === "file" && !S.still){
@@ -300,6 +359,8 @@ async function offlineRender(){
       }
     }
   }
+  const out = renderResult; renderResult = null;
+  return out;
 }
 
 /* ---------------- init ---------------- */
